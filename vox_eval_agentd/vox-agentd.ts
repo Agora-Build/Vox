@@ -43,7 +43,7 @@ import { prepareAccountRuntime } from './account-session-runtime';
 import { createAccountWorkspace, initializeAccountWorkspaces } from './account-workspace';
 import { normalizeDialableNumber } from '../shared/steps';
 import { DialfClient, probeDialf, resolveDialfSocketPath, withSim, type DialfProbe } from './dialf-client';
-import { runPhoneJob, finishPhoneMetrics } from './phone-eval';
+import { runPhoneJob, finishPhoneMetrics, type PhoneRunLog } from './phone-eval';
 import { runAnalyzeUpload, capabilitiesFor, aevalOnPath, writeLimited } from './analyze-upload';
 import { detectLinkType, withLinkType } from './link-type';
 import { NetSignalsDetector, withNetSignals } from './net-signals';
@@ -2121,19 +2121,21 @@ class VoxEvalAgentDaemon {
    * poisoned by the read-timeout that got us here. All errors swallowed; when
    * the call already ended both ops are cheap no-ops.
    */
-  private async dialfSafetyHangup(jobId: number): Promise<void> {
+  private async dialfSafetyHangup(jobId: number, log: PhoneRunLog): Promise<void> {
     let rescue: DialfClient | null = null;
     try {
       rescue = new DialfClient(resolveDialfSocketPath());
       await rescue.connect();
-      // Scope the cancel to OUR job by name so a shared dialfd (multi-agent
-      // host) never has another run's job cancelled by this rescue; the
-      // hangup itself is per-line, matching the one-call-per-host model.
-      await rescue.call('job.cancel', { name: `vox-job-${jobId}` }, 5_000).catch(() => undefined);
-      await rescue.call('call.hangup', {}, 10_000).catch(() => undefined);
-      console.log('[Daemon] safety hangup issued');
-    } catch (e) {
-      console.warn('[Daemon] safety hangup unavailable:', e instanceof Error ? e.message : e);
+      const cancel = await rescue.call('job.cancel', { name: `vox-job-${jobId}` }, 5_000)
+        .then((data) => {
+          const cancelled = (data as { cancelled?: unknown } | null)?.cancelled;
+          return { cancelAcknowledged: true, cancelled: typeof cancelled === 'boolean' ? cancelled : null };
+        }, () => ({ cancelAcknowledged: false, cancelled: null }));
+      const hangupAcknowledged = await rescue.call('call.hangup', {}, 10_000)
+        .then(() => true, () => false);
+      log('DialF cleanup finished', { ...cancel, hangupAcknowledged });
+    } catch {
+      log('DialF cleanup unavailable', { cancelAcknowledged: false, hangupAcknowledged: false });
     } finally {
       rescue?.close();
     }
@@ -2174,6 +2176,13 @@ class VoxEvalAgentDaemon {
     console.log(`[Daemon] Executing PHONE job ${job.id} (DialF)`);
     const probe = await probeDialf();
     if (!probe.ok) throw new Error(`phone capability unavailable: ${probe.reason}`);
+    const dialfVersion = /^v?\d{1,4}\.\d{1,4}\.\d{1,4}$/.test(probe.version ?? '') ? probe.version : null;
+    const log: PhoneRunLog = (event, details) => {
+      console.log(`[Daemon] Phone call ${JSON.stringify({
+        event, at: new Date().toISOString(), jobId: job.id, agentId: this.agentId,
+        dialfJob: `vox-job-${job.id}`, dialfVersion, ...details,
+      })}`);
+    };
 
     const config = (job.config || {}) as Record<string, unknown>;
     if (typeof config.scenario !== 'string') throw new Error('job.config.scenario is required');
@@ -2219,7 +2228,8 @@ class VoxEvalAgentDaemon {
         {
           dialfCall: (op, fields, timeoutMs) => client.call(op, fields, timeoutMs),
           executeRestful: (stepIndex) => this.executeRestfulStep(job.id, stepIndex, probe.phoneNumber),
-          safetyHangup: () => this.dialfSafetyHangup(job.id),
+          log,
+          safetyHangup: () => this.dialfSafetyHangup(job.id, log),
           analyze: (dir) => this.runAevalAnalyze(dir),
           parseMetrics: (dir) => {
             const metricsFile = path.join(dir, 'analysis', 'metrics.json');

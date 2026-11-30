@@ -50,6 +50,48 @@ interface DialfFrame {
   data?: unknown;
 }
 
+export interface DialfCallDiagnostics {
+  reason: string;
+  callId?: string;
+  disconnectCause?: number;
+  dialfElapsedMs?: number;
+}
+
+export class DialfResponseError extends Error {
+  constructor(message: string, readonly callDiagnostics?: DialfCallDiagnostics) {
+    super(message);
+  }
+}
+
+function readCallDiagnostics(data: unknown, jobName: unknown): DialfCallDiagnostics | undefined {
+  const details = (data as { call_diagnostics?: unknown } | null)?.call_diagnostics as {
+    reason?: unknown;
+    job_name?: unknown;
+    call_id?: unknown;
+    elapsed_ms?: unknown;
+    transitions?: unknown;
+  } | undefined;
+  if (!details || typeof jobName !== 'string' || details.job_name !== jobName) return undefined;
+  const reason = details.reason;
+  if (typeof reason !== 'string' || !['disconnected', 'phone_connection_lost', 'cancelled', 'answer_timeout'].includes(reason)) {
+    return undefined;
+  }
+  const diagnostics: DialfCallDiagnostics = { reason };
+  if (typeof details.call_id === 'string' && /^ac-\d{1,12}$/.test(details.call_id)) {
+    diagnostics.callId = details.call_id;
+  }
+  if (typeof details.elapsed_ms === 'number' && Number.isSafeInteger(details.elapsed_ms) && details.elapsed_ms >= 0) {
+    diagnostics.dialfElapsedMs = details.elapsed_ms;
+  }
+  const terminal = Array.isArray(details.transitions)
+    ? details.transitions.at(-1) as { state?: unknown; disconnect_cause?: unknown } | null
+    : null;
+  if (terminal?.state === 'ended' && typeof terminal.disconnect_cause === 'number' && Number.isSafeInteger(terminal.disconnect_cause)) {
+    diagnostics.disconnectCause = terminal.disconnect_cause;
+  }
+  return diagnostics;
+}
+
 export class DialfClient {
   private sock: net.Socket | null = null;
   private buffer = '';
@@ -101,7 +143,10 @@ export class DialfClient {
           if (frame.done) {
             cleanup();
             if (frame.ok) resolve(frame.data);
-            else reject(new Error(`dialf ${op}: ${frame.error ?? 'unknown error'}`));
+            else {
+              const diagnostics = op === 'job.run' ? readCallDiagnostics(frame.data, fields.name) : undefined;
+              reject(new DialfResponseError(`dialf ${op}: ${frame.error ?? 'unknown error'}`, diagnostics));
+            }
             return;
           }
           // done:false interim events (only autoanswer.serve) — ignored here;

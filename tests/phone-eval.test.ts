@@ -1,4 +1,5 @@
 import { describe, it, expect } from "vitest";
+import { DialfResponseError } from "../vox_eval_agentd/dialf-client";
 import * as fs from "fs";
 import * as os from "os";
 import * as path from "path";
@@ -349,8 +350,13 @@ describe("runPhoneJob (orchestration, injected deps)", () => {
   };
 
   it("happy path: dial job dispatched with sized timeout, metrics + callMetadata returned", async () => {
-    const { deps, calls, tmp } = mkDeps();
+    const logs: Array<[string, Record<string, unknown>]> = [];
+    const { deps, calls, tmp } = mkDeps({ log: (event, details) => logs.push([event, details]) });
     const out = await runPhoneJob(cfg, deps as any);
+    expect(logs).toEqual([
+      ["DialF job.run started", { stepCount: 5, answerTimeoutMs: 30_000, rpcTimeoutMs: 160_000, recordingLocation: "dialf_config" }],
+      ["DialF job.run returned", { elapsedMs: expect.any(Number), disposition: "completed", answerLatencyMs: 4_000, callDurationMs: 30_000, hasRecording: true }],
+    ]);
     expect(calls[0].op).toBe("job.run");
     expect(calls[0].fields.name).toBe("vox-job-42");
     expect(calls[0].fields.steps[0].type).toBe("call.dial");
@@ -451,6 +457,54 @@ describe("runPhoneJob (orchestration, injected deps)", () => {
     await runPhoneJob(cfg, good.deps as any);
     expect(good.hangups()).toBe(0);
     fs.rmSync(good.tmp, { recursive: true, force: true });
+  });
+
+  it.each([
+    ["dialf job.run: call ended before it was answered", "call_ended_before_answer"],
+    ["dialf job.run: call not answered within 30000ms", "answer_timeout"],
+    ["dialf job.run: timed out after 160000ms", "rpc_timeout"],
+    ["dialf job.run: dial failed for +15551234", "dialf_error"],
+  ])("logs the failure before cleanup as %s (%s)", async (message, reason) => {
+    const failure = new Error(message);
+    const events: string[] = [];
+    const { deps, tmp } = mkDeps({
+      dialfCall: async () => { throw failure; },
+      log: (event, details) => {
+        events.push(event);
+        if (event === "DialF job.run failed") {
+          expect(details).toEqual({ elapsedMs: expect.any(Number), reason });
+        }
+      },
+      safetyHangup: async () => { events.push("cleanup"); },
+    });
+
+    try {
+      await expect(runPhoneJob(cfg, deps)).rejects.toBe(failure);
+      expect(events).toEqual(["DialF job.run started", "DialF job.run failed", "cleanup"]);
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it("logs optional structured diagnostics while retaining the original error for job completion", async () => {
+    const failure = new DialfResponseError("dialf job.run: lost phone connection while waiting for the call to be answered", {
+      reason: "phone_connection_lost",
+      callId: "ac-4",
+      dialfElapsedMs: 10_690,
+    });
+    const logs: Array<[string, Record<string, unknown>]> = [];
+    const { deps, tmp } = mkDeps({
+      dialfCall: async () => { throw failure; },
+      log: (event, details) => logs.push([event, details]),
+    });
+    try {
+      await expect(runPhoneJob(cfg, deps)).rejects.toBe(failure);
+      expect(logs.at(-1)).toEqual(["DialF job.run failed", {
+        elapsedMs: expect.any(Number), reason: "phone_connection_lost", callId: "ac-4", dialfElapsedMs: 10_690,
+      }]);
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
   });
 
   it("enforced hangup: session block without a teardown hangup still ends with call.hangup", async () => {
