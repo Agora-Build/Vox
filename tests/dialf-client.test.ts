@@ -3,14 +3,17 @@ import * as net from "net";
 import * as os from "os";
 import * as path from "path";
 import * as fs from "fs";
-import { DialfClient, probeDialf, REQUIRED_DIALF_STEPS, simReportFrom, withSim } from "../vox_eval_agentd/dialf-client";
+import { DialfClient, DialfResponseError, probeDialf, REQUIRED_DIALF_STEPS, simReportFrom, withSim } from "../vox_eval_agentd/dialf-client";
 
 // Fake dialfd: a Unix-socket line-JSON server scripted per-op (DialF
 // docs/INTEGRATION.md contract shapes, v0.3.8).
 
 type OpHandler = (req: any) => any | null; // null = no response (timeout test)
 
-function fakeDialfd(handlers: Record<string, OpHandler>): { server: net.Server; sockPath: string } {
+function fakeDialfd(
+  handlers: Record<string, OpHandler>,
+  failures: Record<string, { error: string; data?: unknown }> = {},
+): { server: net.Server; sockPath: string } {
   const sockPath = path.join(os.tmpdir(), `fake-dialfd-${Date.now()}-${Math.random().toString(36).slice(2, 8)}.sock`);
   const server = net.createServer((conn) => {
     let buf = "";
@@ -23,6 +26,11 @@ function fakeDialfd(handlers: Record<string, OpHandler>): { server: net.Server; 
         let req: any;
         try { req = JSON.parse(line); } catch {
           conn.write(JSON.stringify({ id: "", done: true, ok: false, error: "parse error" }) + "\n");
+          continue;
+        }
+        const failure = failures[req.op];
+        if (failure) {
+          conn.write(JSON.stringify({ id: req.id, done: true, ok: false, ...failure }) + "\n");
           continue;
         }
         const h = handlers[req.op];
@@ -73,6 +81,43 @@ describe("DialfClient", () => {
     expect(again.version).toBe("0.3.8");
     c.close();
     rig2.server.close();
+  });
+
+  it("keeps only matching, typed call diagnostics from a v0.3.24 failure frame", async () => {
+    const rig = fakeDialfd(HEALTHY, {
+      "job.run": {
+        error: "call ended before it was answered (Android Telecom disconnect cause 7)",
+        data: { call_diagnostics: {
+          job_name: "vox-job-42",
+          reason: "disconnected",
+          call_id: "ac-3",
+          elapsed_ms: 10_690,
+          remote_number: "+15550109876",
+          transitions: [
+            { state: "dialing", elapsed_ms: 21 },
+            { state: "ended", disconnect_cause: 7, elapsed_ms: 10_553 },
+          ],
+        } },
+      },
+    });
+    const client = new DialfClient(rig.sockPath);
+    await client.connect();
+    try {
+      const error = await client.call("job.run", { name: "vox-job-42" }).catch((failure: unknown) => failure);
+      expect(error).toBeInstanceOf(DialfResponseError);
+      expect((error as DialfResponseError).message).toBe(
+        "dialf job.run: call ended before it was answered (Android Telecom disconnect cause 7)",
+      );
+      expect((error as DialfResponseError).callDiagnostics).toEqual({
+        reason: "disconnected", callId: "ac-3", disconnectCause: 7, dialfElapsedMs: 10_690,
+      });
+      await expect(client.call("job.run", { name: "vox-job-43" })).rejects.toMatchObject({
+        callDiagnostics: undefined,
+      });
+    } finally {
+      client.close();
+      rig.server.close();
+    }
   });
 
   it("times out per-call when the daemon never answers", async () => {

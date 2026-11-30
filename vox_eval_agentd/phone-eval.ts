@@ -10,6 +10,7 @@
 import * as fs from 'fs';
 import * as path from 'path';
 import { createHash } from 'crypto';
+import { DialfResponseError } from './dialf-client';
 import { PHONE_NUMBER_RE, illegalPhoneStepType, illegalWebVocabInPhone, walkStepList, stepsContainCallDial } from '../shared/steps';
 
 // ---- compiler ---------------------------------------------------------------
@@ -479,7 +480,11 @@ export function computePhoneRateEntries(
 
 // ---- orchestration ----------------------------------------------------------
 
+export type PhoneRunLog = (event: string, details: Record<string, string | number | boolean | null>) => void;
+
 export interface PhoneRunDeps {
+  /** Local diagnostics for the call. Never include request steps or raw responses. */
+  log?: PhoneRunLog;
   /** One-shot DialF op on a dedicated connection (DialfClient.call). */
   dialfCall: (op: string, fields: Record<string, unknown>, timeoutMs?: number) => Promise<unknown>;
   /** Execute the Setup restful.request step at stepIndex via Core's trusted
@@ -511,6 +516,15 @@ export interface PhoneRunConfig {
   resolveRelativeFile?: CompileOpts['resolveRelativeFile'];
   /** Docker↔host bridge dir (VOX_DIALF_EXCHANGE_DIR); null = host-run daemon. */
   exchangeDir?: string | null;
+}
+
+function dialfFailureReason(error: unknown): string {
+  const message = error instanceof Error ? error.message : '';
+  if (message === 'dialf job.run: call ended before it was answered') return 'call_ended_before_answer';
+  if (/^dialf job\.run: call not answered within \d+ms$/.test(message)) return 'answer_timeout';
+  if (/^dialf job\.run: timed out after \d+ms$/.test(message)) return 'rpc_timeout';
+  if (message === 'dialf job.run: cancelled while waiting for the call to be answered') return 'cancelled';
+  return 'dialf_error';
 }
 
 export interface PhoneRunOutput {
@@ -574,6 +588,14 @@ export async function runPhoneJob(cfg: PhoneRunConfig, deps: PhoneRunDeps): Prom
   // exchange dir so the container can read them. An older dialfd ignores the
   // field and buildSessionDir then fails on the missing legs — upgrade dialfd.
   const recordDir = cfg.exchangeDir ? path.join(cfg.exchangeDir, 'recordings') : undefined;
+  const answerTimeout = steps.find((step) => step.type === 'call.wait_answered')?.timeout_ms;
+  const started = performance.now();
+  deps.log?.('DialF job.run started', {
+    stepCount: steps.length,
+    answerTimeoutMs: typeof answerTimeout === 'number' && Number.isFinite(answerTimeout) ? answerTimeout : null,
+    rpcTimeoutMs: timeoutMs,
+    recordingLocation: recordDir ? 'exchange' : 'dialf_config',
+  });
   let result: DialfJobResult;
   try {
     result = (await deps.dialfCall(
@@ -582,6 +604,11 @@ export async function runPhoneJob(cfg: PhoneRunConfig, deps: PhoneRunDeps): Prom
       timeoutMs,
     )) as DialfJobResult;
   } catch (e) {
+    const diagnostics = e instanceof DialfResponseError ? e.callDiagnostics : undefined;
+    deps.log?.('DialF job.run failed', {
+      elapsedMs: Math.round(performance.now() - started),
+      ...(diagnostics ?? { reason: dialfFailureReason(e) }),
+    });
     // A read-timeout or transport error can strand a live carrier call —
     // rescue on a fresh connection, then fail the job with the real cause.
     await deps.safetyHangup();
@@ -589,6 +616,14 @@ export async function runPhoneJob(cfg: PhoneRunConfig, deps: PhoneRunDeps): Prom
   }
 
   const disposition = result.call?.end_reason ?? 'unknown';
+  deps.log?.('DialF job.run returned', {
+    elapsedMs: Math.round(performance.now() - started),
+    disposition: ['completed', 'far_end_hangup', 'no_answer', 'busy', 'rejected'].includes(disposition)
+      ? disposition : 'unknown',
+    answerLatencyMs: typeof result.call?.answer_latency_ms === 'number' ? result.call.answer_latency_ms : null,
+    callDurationMs: typeof result.call?.duration_ms === 'number' ? result.call.duration_ms : null,
+    hasRecording: Boolean(result.recording?.rx || result.recording?.mix),
+  });
   // far_end_hangup mid-conversation is a FAILED eval (partial results are never
   // reported — existing policy); completed is the only success disposition.
   if (disposition !== 'completed') {
