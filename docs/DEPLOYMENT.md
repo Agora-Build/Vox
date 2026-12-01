@@ -964,6 +964,79 @@ volumes:
 
 Put a reverse proxy (nginx, Caddy, Traefik) in front for SSL termination.
 
+### Move Vox PostgreSQL between Docker hosts
+
+Use [`scripts/vox-postgres.sh`](../scripts/vox-postgres.sh) on Linux Docker hosts.
+The source should be a PostgreSQL container, such as the database resource
+managed by Coolify. The helper runs PostgreSQL tools inside the containers and
+initializes PostgreSQL 15 or newer.
+
+1. On the source host, find the PostgreSQL container and major version. Use the
+   database name and role from the old Core's `DATABASE_URL`. The role needs
+   read access to the whole database, including the plugin schemas.
+
+   ```bash
+   docker ps --format 'table {{.Names}}\t{{.Image}}'
+   docker exec OLD_POSTGRES_CONTAINER postgres --version
+   ```
+
+2. For the final backup, pause schedules and new submissions, let active jobs
+   and uploads finish, and stop the old Core. Keep the source PostgreSQL
+   container running for the dump. Replace the example container, database,
+   and role names with your own.
+
+   ```bash
+   ./scripts/vox-postgres.sh dump OLD_POSTGRES_CONTAINER vox vox vox-final.dump
+   sha256sum vox-final.dump
+   ```
+
+   Transfer the archive over the approved SSH jump path, and verify the
+   checksum on the destination. The archive contains application data from all
+   schemas. It has mode 0600. Cluster roles and S3/R2 objects are managed
+   separately.
+
+3. On the destination, create a private Docker network and an environment
+   file with separate admin and Vox database passwords. Run these commands in
+   Bash. This example uses PostgreSQL 18 as the destination. To keep the
+   database version, use the source major version if it is 15 or newer.
+   Rehearse the restore before cutting over when changing major versions.
+
+   ```bash
+   docker network create vox-private
+   (
+     umask 077
+     set -o noclobber
+     printf 'POSTGRES_PASSWORD=%s\nVOX_DB_PASSWORD=%s\n' \
+       "$(openssl rand -hex 32)" "$(openssl rand -hex 32)" > "$HOME/vox-postgres.env"
+   )
+   ./scripts/vox-postgres.sh init vox-db postgres:18-alpine vox-private "$HOME/vox-postgres.env"
+   ./scripts/vox-postgres.sh restore vox-db vox vox vox-final.dump
+   ```
+
+   The new database and login role both default to `vox`. Set `VOX_DB_NAME`
+   and `VOX_DB_USER` in `$HOME/vox-postgres.env` to choose other names. Restore using
+   that database's owner. The helper gives that role ownership of restored
+   objects and skips source owners and ACLs. Recreate any additional grants
+   required by your deployment. The database volume is `vox-db-data`, and
+   PostgreSQL listens on the Docker network with no published host port.
+   Restore needs temporary space for the archive inside the container. Keep
+   Core and other writers off the destination database until restore finishes.
+   The password file and Docker container environment contain credentials.
+
+4. Compare the migrated data before starting Core. For example, check the
+   schema version and job/result counts in both databases.
+
+   ```bash
+   docker exec vox-db psql -X -U vox -d vox -c \
+     'SELECT version FROM _schema_version; SELECT count(*) FROM eval_jobs; SELECT count(*) FROM eval_results;'
+   ```
+
+   Join Core to `vox-private` and set its `DATABASE_URL` to
+   `postgresql://vox:<VOX_DB_PASSWORD>@vox-db:5432/vox`. Preserve the existing
+   `CREDENTIAL_ENCRYPTION_KEY`, `SESSION_SECRET`, plugin list, and artifact
+   storage settings. After Core starts, check its deployment logs, sign in,
+   and open an older result and recording before switching traffic.
+
 ## Post-Deploy Checklist
 
 - [ ] App starts without errors (`SESSION_SECRET` is set)
