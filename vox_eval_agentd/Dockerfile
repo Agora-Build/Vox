@@ -74,10 +74,10 @@ WORKDIR /app
 # default and aeval resolves the card ID by reading it. The broker target
 # never does audio I/O (setup:account only) and needs none of this.
 ARG TARGETARCH
-ARG AEVAL_VERSION=v0.5.4
+ARG AEVAL_VERSION=v0.5.5
 # Override the matching checksum too when selecting a different release.
-ARG AEVAL_SHA256_X86_64=2307c3c456e77cb60bbcf02995beb23214a5ae98326f3d781f516e8a0bf42ecb
-ARG AEVAL_SHA256_ARM64=a9099fe3a840ffcfa249e8de4b801205b3a9065ef973389962ce8c040d953e24
+ARG AEVAL_SHA256_X86_64=b4aab22489760b69d8583e973b7b0f9a4e250879d86d6430807fea9ed31932a5
+ARG AEVAL_SHA256_ARM64=3957f4f23d0f8e6164bc401490e012b9d9156de9837906346032306ae345667d
 RUN case "${TARGETARCH}" in \
       arm64) ARCH=arm64; SHA256="${AEVAL_SHA256_ARM64}" ;; \
       amd64|"") ARCH=x86_64; SHA256="${AEVAL_SHA256_X86_64}" ;; \
