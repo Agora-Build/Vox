@@ -13,7 +13,7 @@ with all schemas and data from the selected database.
 Run init on the destination. It uses the specified Docker network and
 creates a fresh CONTAINER-data volume. ENV_FILE must contain
 POSTGRES_PASSWORD and VOX_DB_PASSWORD. VOX_DB_USER and VOX_DB_NAME default to
-vox. Choose the source major version or a tested newer PostgreSQL image.
+vox. Choose a PostgreSQL 15 or newer image compatible with your dump.
 Run restore on the destination against an empty database. It restores in a
 single transaction with the destination role as owner.
 USAGE
@@ -62,15 +62,14 @@ dump_database() (
 
     pg_exec "$container" "$role" pg_dump --no-password --host=/var/run/postgresql \
         --username="$role" --dbname="$database" --format=custom </dev/null > "$temporary"
-    docker exec -i "$container" pg_restore --list < "$temporary" >/dev/null
     # Publish only the complete archive and fail if another dump claimed this path.
     ln -T -- "$temporary" "$archive"
     printf 'Backup written to %s\n' "$archive"
 )
 
-init_database() {
+init_database() (
     local container=$1 image=$2 network=$3 env_file=$4 volume="$1-data"
-    local version data_dir mount_dir network_driver attempt
+    local version data_dir mount_dir network_driver attempt init_id container_id=''
     [[ -r "$env_file" ]] || fail "Cannot read $env_file"
     network_driver=$(docker network inspect --format '{{.Driver}}' "$network")
     case "$network_driver" in
@@ -97,6 +96,7 @@ init_database() {
     ')
     [[ "$version" =~ ^postgres\ \(PostgreSQL\)\ ([0-9]+)\. ]] || fail "Unrecognized PostgreSQL version: $version"
     local major=${BASH_REMATCH[1]}
+    (( major >= 15 )) || fail 'Initialization requires PostgreSQL 15 or newer (psql \getenv).'
     if (( major >= 18 )); then
         mount_dir=/var/lib/postgresql
         data_dir="$mount_dir/$major/docker"
@@ -105,10 +105,28 @@ init_database() {
         data_dir=$mount_dir
     fi
 
-    docker run --detach --name "$container" --restart unless-stopped \
+    # Label this attempt's fresh volume so error cleanup can verify ownership.
+    init_id=$(cat /proc/sys/kernel/random/uuid)
+    docker volume create --label "build.agora.vox.pg-init=$init_id" "$volume" >/dev/null
+    local volume_owner='{{index .Labels "build.agora.vox.pg-init"}}'
+    [[ "$(docker volume inspect --format "$volume_owner" "$volume")" == "$init_id" ]] \
+        || fail "Volume already exists: $volume"
+
+    cleanup_init() {
+        if [[ -n "$container_id" ]] && ! docker rm -f "$container_id" >/dev/null; then
+            printf 'Could not remove the failed initialization container %s\n' "$container_id" >&2
+        fi
+        if [[ "$(docker volume inspect --format "$volume_owner" "$volume" 2>/dev/null)" == "$init_id" ]]; then
+            docker volume rm "$volume" >/dev/null || printf 'Could not remove the initialization volume %s\n' "$volume" >&2
+        fi
+    }
+    trap cleanup_init EXIT
+
+    container_id=$(docker create --name "$container" --restart unless-stopped \
         --network "$network" --env-file "$env_file" \
         --env POSTGRES_USER=postgres --env POSTGRES_DB=postgres --env "PGDATA=$data_dir" \
-        --mount "type=volume,source=$volume,target=$mount_dir" "$image" >/dev/null
+        --mount "type=volume,source=$volume,target=$mount_dir" "$image")
+    docker start "$container_id" >/dev/null
 
     # The image's temporary init server only listens on its Unix socket.
     for ((attempt = 0; attempt < 60; attempt++)); do
@@ -118,7 +136,7 @@ init_database() {
         fi
         sleep 1
     done
-    (( attempt < 60 )) || fail "PostgreSQL did not become ready. Check docker logs $container."
+    (( attempt < 60 )) || fail "PostgreSQL in $container did not become ready within 60 seconds."
 
     docker exec -i "$container" sh -eu -c '
         export VOX_DB_NAME="${VOX_DB_NAME:-vox}" VOX_DB_USER="${VOX_DB_USER:-vox}"
@@ -131,14 +149,14 @@ init_database() {
 CREATE ROLE :"app_role" LOGIN PASSWORD :'app_password';
 CREATE DATABASE :"db_name" OWNER :"app_role";
 SQL
+    trap - EXIT
     printf 'PostgreSQL is ready in %s. Volume %s is attached on network %s.\n' "$container" "$volume" "$network"
-}
+)
 
-restore_database() {
-    local container=$1 database=$2 role=$3 archive=$4 empty
+restore_database() (
+    local container=$1 database=$2 role=$3 archive=$4 empty staged_dir staged_archive
     check_database_name "$database"
     [[ -f "$archive" && -r "$archive" ]] || fail "Cannot read archive $archive"
-    docker exec -i "$container" pg_restore --list < "$archive" >/dev/null
     empty=$(pg_exec "$container" "$role" psql -X --no-password --host=/var/run/postgresql \
         --username="$role" --dbname="$database" --set=ON_ERROR_STOP=1 --tuples-only --no-align <<'SQL'
 SELECT NOT EXISTS (
@@ -153,11 +171,22 @@ SELECT NOT EXISTS (
 SQL
     )
     [[ "$empty" == t ]] || fail "Restore requires an empty destination database: $database"
+
+    # A regular file lets pg_restore seek within an archive generated on stdout.
+    staged_dir=$(docker exec "$container" mktemp -d /tmp/vox-pg-restore.XXXXXX)
+    staged_archive="$staged_dir/vox.dump"
+    cleanup_restore() {
+        docker exec "$container" rm -f -- "$staged_archive" >/dev/null &&
+            docker exec "$container" rmdir -- "$staged_dir" >/dev/null ||
+            printf 'Could not clean up the staged archive in %s:%s\n' "$container" "$staged_dir" >&2
+    }
+    trap cleanup_restore EXIT
+    docker exec -i "$container" sh -ec 'umask 077; cat > "$1"' sh "$staged_archive" < "$archive"
     pg_exec "$container" "$role" pg_restore --no-password --host=/var/run/postgresql \
         --username="$role" --dbname="$database" --no-owner --no-privileges \
-        --single-transaction --exit-on-error < "$archive"
+        --single-transaction --exit-on-error "$staged_archive" </dev/null
     printf 'Restored %s into %s/%s\n' "$archive" "$container" "$database"
-}
+)
 
 case "${1:---help}" in
     --help|-h|help) usage ;;

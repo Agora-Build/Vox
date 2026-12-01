@@ -968,7 +968,8 @@ Put a reverse proxy (nginx, Caddy, Traefik) in front for SSL termination.
 
 Use [`scripts/vox-postgres.sh`](../scripts/vox-postgres.sh) on Linux Docker hosts.
 The source should be a PostgreSQL container, such as the database resource
-managed by Coolify. The helper runs PostgreSQL tools inside the containers.
+managed by Coolify. The helper runs PostgreSQL tools inside the containers and
+initializes PostgreSQL 15 or newer.
 
 1. On the source host, find the PostgreSQL container and major version. Use the
    database name and role from the old Core's `DATABASE_URL`. The role needs
@@ -996,9 +997,9 @@ managed by Coolify. The helper runs PostgreSQL tools inside the containers.
 
 3. On the destination, create a private Docker network and an environment
    file with separate admin and Vox database passwords. Run these commands in
-   Bash. This example uses PostgreSQL 18 as the destination. For a move that
-   keeps the database version, use the source major version. Rehearse the
-   restore before cutting over when changing major versions.
+   Bash. This example uses PostgreSQL 18 as the destination. To keep the
+   database version, use the source major version if it is 15 or newer.
+   Rehearse the restore before cutting over when changing major versions.
 
    ```bash
    docker network create vox-private
@@ -1018,6 +1019,9 @@ managed by Coolify. The helper runs PostgreSQL tools inside the containers.
    objects and skips source owners and ACLs. Recreate any additional grants
    required by your deployment. The database volume is `vox-db-data`, and
    PostgreSQL listens on the Docker network with no published host port.
+   Restore needs temporary space for the archive inside the container. Keep
+   Core and other writers off the destination database until restore finishes.
+   The password file and Docker container environment contain credentials.
 
 4. Compare the migrated data before starting Core. For example, check the
    schema version and job/result counts in both databases.
