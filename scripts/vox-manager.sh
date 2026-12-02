@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # vox-manager-script: 1
 #
-# Install, upgrade or roll back vox-eval-agentd and/or vox-clash-runner containers.
+# Deploy Vox Core or manage vox-eval-agentd and vox-clash-runner containers.
 #
 # EVAL_TOKEN selects vox-eval-agentd; CLASH_TOKEN selects vox-clash-runner.
 #
@@ -26,6 +26,7 @@ export -n EVAL_TOKEN CLASH_TOKEN AGENT_TOKEN RUNNER_TOKEN
 
 usage() {
     echo "Usage: $0 [vox_agent] [--env path/to/.env] [--force]"
+    echo "       $0 vox [--env path/to/vox-core.env]"
     echo "       $0 vox check-env [--env path/to/vox-core.env]"
     echo "       $0 self"
     echo ""
@@ -33,15 +34,15 @@ usage() {
     echo "  --env      Env file to load (default: .env in the current working directory)."
     echo "  --force    Skip health waits and confirm install/replacement; may interrupt evals or remove DialF support."
     echo "  self       Update this script from the official Vox main branch; no Docker or .env needed."
-    echo "  vox check-env  Validate the production Core env file (default: ./vox-core.env)."
-    echo "                 Core installation/upgrade is not supported yet."
+    echo "  vox        Deploy Core with ./vox-core.env by default, or select a file with --env."
+    echo "  vox check-env  Validate the Core env file without deploying."
     echo "  No arguments installs/upgrades vox_agent using .env in the current directory."
     echo "  EVAL_TOKEN selects eval; CLASH_TOKEN selects Clash. Missing/empty tokens leave that service untouched."
     echo "  EVAL_VERSION / CLASH_VERSION select each service's image tag or sha256 manifest digest (default: latest)."
     echo "  WEB_SESSION_MINT_TIMEOUT_SECONDS sets the login budget (default/max: 600s)."
     echo "  VOX_BROWSER_ASSISTANCE_TIMEOUT_SECONDS sets browser assistance (default: 120s, capped by login budget)."
     echo "  A positional env-file path is still accepted for compatibility."
-    echo "  Maintenance: VOX_INSTANCE_DISABLED=true in the env file skips all container operations, even with --force."
+    echo "  Agent maintenance: VOX_INSTANCE_DISABLED=true skips agent and runner operations, even with --force."
 }
 
 print_env_sample() {
@@ -68,20 +69,69 @@ env_config_error() {
     exit 1
 }
 
-core_env_error() {
+core_error() {
     printf 'Error: %s\n' "$1" >&2
     exit 1
 }
 
-check_core_env() (
+valid_image_version() {
+    [[ "$1" =~ ^[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,127}$ || "$1" =~ ^sha256:[a-f0-9]{64}$ ]]
+}
+
+deploy_core() {
+    local file="$1" port="$2" version="$3" network="$4"
+    local image container_id driver state deadline address="http://127.0.0.1:$port"
+    if [[ "$version" = sha256:* ]]; then image="ghcr.io/agora-build/vox@$version"
+    else image="ghcr.io/agora-build/vox:$version"; fi
+
+    command -v docker >/dev/null || core_error 'Docker is required to deploy Core.'
+    command -v curl >/dev/null || core_error 'curl is required to verify Core startup.'
+    if docker container inspect vox-core >/dev/null 2>&1; then
+        core_error 'Container vox-core already exists. Inspect it with docker ps -a --filter name=vox-core.'
+    fi
+    driver=$(docker network inspect --format '{{.Driver}}' -- "$network") \
+        || core_error "Check the Docker network $network and attach your PostgreSQL container before deploying."
+    case "$driver" in
+        host|null) core_error 'Core requires a Docker network with loopback port publishing.' ;;
+    esac
+
+    printf 'Deploying %s on %s\n' "$image" "$network"
+    container_id=$(docker create --quiet --pull=always --name vox-core --restart unless-stopped \
+        --network "$network" --env-file "$file" --publish "127.0.0.1:$port:$port" "$image") \
+        || core_error 'Could not create the Vox Core container.'
+    if ! docker container start "$container_id" >/dev/null; then
+        docker container rm "$container_id" >/dev/null || true
+        core_error 'Could not start vox-core. Fix the Docker error and retry.'
+    fi
+
+    deadline=$((SECONDS + 60))
+    printf 'Waiting for Vox Core to finish startup at %s\n' "$address"
+    while ((SECONDS < deadline)); do
+        state=$(docker container inspect --format '{{.State.Status}}' "$container_id") \
+            || core_error 'Could not read the Vox Core container state.'
+        case "$state" in
+            exited|dead) break ;;
+            running)
+                if curl --fail --silent --noproxy '*' --max-time 2 --output /dev/null "$address/api/health"; then
+                    printf 'Vox Core is ready at %s\n' "$address"
+                    return 0
+                fi
+                ;;
+        esac
+        sleep 1
+    done
+    core_error 'Vox Core did not become ready. Check docker logs --tail 100 vox-core.'
+}
+
+manage_core() (
     set +x
-    local file="$1" mode line key plugin port hostname line_number=0
+    local file="$1" action="$2" mode line key plugin port hostname version network line_number=0
     local -A config=() plugins=()
     local -a missing=() plugin_ids=()
     local origin_pattern='^https?://([[:alnum:]_.-]+|\[[0-9a-fA-F:.]+\])(:([0-9]{1,5}))?/?$'
 
-    [[ -f "$file" && -r "$file" ]] || core_env_error "Core env file must be a readable regular file: $file"
-    mode=$(stat -Lc '%a' -- "$file") || core_env_error "Cannot read permissions for $file"
+    [[ -f "$file" && -r "$file" ]] || core_error "Core env file must be a readable regular file: $file"
+    mode=$(stat -Lc '%a' -- "$file") || core_error "Cannot read permissions for $file"
     case "$mode" in
         400|600) ;;
         *)
@@ -98,10 +148,10 @@ check_core_env() (
         line=${line#"${line%%[![:space:]]*}"}
         [[ -z "$line" || "$line" = \#* ]] && continue
         if [[ ! "$line" =~ ^([a-zA-Z_][a-zA-Z0-9_]*)=(.*)$ ]]; then
-            core_env_error "Core env line $line_number must use KEY=value."
+            core_error "Core env line $line_number must use KEY=value."
         fi
         key=${BASH_REMATCH[1]}
-        [[ ! ${config[$key]+set} ]] || core_env_error "Duplicate Core setting $key on line $line_number."
+        [[ ! ${config[$key]+set} ]] || core_error "Duplicate Core setting $key on line $line_number."
         config[$key]=${BASH_REMATCH[2]}
     done < "$file"
 
@@ -118,39 +168,43 @@ check_core_env() (
     if [[ -n ${config[VOX_CORE_INTERNAL_URL]:-} && -z ${config[VOX_CORE_ROUTING_SECRET]:-} ]]; then
         missing+=(VOX_CORE_ROUTING_SECRET)
     fi
-    ((${#missing[@]} == 0)) || core_env_error "Missing Core settings: ${missing[*]}"
+    ((${#missing[@]} == 0)) || core_error "Missing Core settings: ${missing[*]}"
 
     [[ ${config[DATABASE_URL]} =~ ^postgres(ql)?://[^[:space:]\<\>]+$ ]] \
-        || core_env_error 'DATABASE_URL must be a PostgreSQL connection URI.'
-    [[ ${config[NODE_ENV]} = production ]] || core_env_error 'NODE_ENV must be production.'
+        || core_error 'DATABASE_URL must be a PostgreSQL connection URI.'
+    [[ ${config[NODE_ENV]} = production ]] || core_error 'NODE_ENV must be production.'
     [[ ${config[APP_URL]} = https://* && ${config[APP_URL]} =~ $origin_pattern ]] &&
         ((10#${BASH_REMATCH[3]:-443} >= 1 && 10#${BASH_REMATCH[3]:-443} <= 65535)) \
-        || core_env_error 'APP_URL must be the public HTTPS origin.'
+        || core_error 'APP_URL must be the public HTTPS origin.'
     [[ ${config[CREDENTIAL_ENCRYPTION_KEY]} =~ ^[0-9a-fA-F]{64}$ ]] \
-        || core_env_error 'CREDENTIAL_ENCRYPTION_KEY must contain 64 hexadecimal characters.'
+        || core_error 'CREDENTIAL_ENCRYPTION_KEY must contain 64 hexadecimal characters.'
     [[ ${config[SESSION_SECRET]} != your-session-secret-change-in-production ]] \
-        || core_env_error 'SESSION_SECRET contains the example placeholder.'
-    [[ ${config[INIT_CODE]} != your-init-code-here ]] || core_env_error 'INIT_CODE contains the example placeholder.'
-    ((${#config[SESSION_SECRET]} >= 32)) || core_env_error 'SESSION_SECRET must contain at least 32 characters.'
-    ((${#config[INIT_CODE]} >= 16)) || core_env_error 'INIT_CODE must contain at least 16 characters.'
+        || core_error 'SESSION_SECRET contains the example placeholder.'
+    [[ ${config[INIT_CODE]} != your-init-code-here ]] || core_error 'INIT_CODE contains the example placeholder.'
+    ((${#config[SESSION_SECRET]} >= 32)) || core_error 'SESSION_SECRET must contain at least 32 characters.'
+    ((${#config[INIT_CODE]} >= 16)) || core_error 'INIT_CODE must contain at least 16 characters.'
 
     port=${config[PORT]:-5000}
     if [[ ! "$port" =~ ^[0-9]{1,5}$ ]] || ((10#$port < 1 || 10#$port > 65535)); then
-        core_env_error 'PORT must be an integer from 1 to 65535.'
+        core_error 'PORT must be an integer from 1 to 65535.'
     fi
+    version=${config[VOX_CORE_VERSION]:-latest}
+    valid_image_version "$version" || core_error 'VOX_CORE_VERSION must be a Docker image tag or sha256 manifest digest.'
+    network=${config[VOX_CORE_NETWORK]:-vox-private}
+    [[ "$network" =~ ^[a-zA-Z0-9][a-zA-Z0-9_.-]*$ ]] || core_error 'VOX_CORE_NETWORK must be a Docker network name.'
     if [[ -n ${config[VOX_CORE_INTERNAL_URL]:-} ]]; then
         local origin_error="VOX_CORE_INTERNAL_URL must be the replica's private HTTP(S) origin."
         [[ ${config[VOX_CORE_INTERNAL_URL]} =~ $origin_pattern ]] &&
-            ((10#${BASH_REMATCH[3]:-80} >= 1 && 10#${BASH_REMATCH[3]:-80} <= 65535)) || core_env_error "$origin_error"
+            ((10#${BASH_REMATCH[3]:-80} >= 1 && 10#${BASH_REMATCH[3]:-80} <= 65535)) || core_error "$origin_error"
         hostname=${BASH_REMATCH[1],,}
         local octet='(25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])'
         local private_ipv4="^((10|127)\.$octet|192\.168|172\.(1[6-9]|2[0-9]|3[01]))\.$octet\.$octet$"
         local numeric_host='^([0-9]+|0x[0-9a-f]*)$'
         [[ "$hostname" = '[::1]' || "$hostname" = *.internal || "$hostname" = *.local ||
            "$hostname" =~ $private_ipv4 || ( "$hostname" != *[.:]* && ! "$hostname" =~ $numeric_host ) ]] \
-            || core_env_error "$origin_error"
+            || core_error "$origin_error"
         ((${#config[VOX_CORE_ROUTING_SECRET]} >= 32)) \
-            || core_env_error 'VOX_CORE_ROUTING_SECRET must contain at least 32 characters.'
+            || core_error 'VOX_CORE_ROUTING_SECRET must contain at least 32 characters.'
     fi
 
     IFS=, read -r -a plugin_ids <<< "${config[VOX_PLUGINS]}"
@@ -161,16 +215,19 @@ check_core_env() (
         case "$plugin" in
             '') continue ;;
             sample|credits|shared-agents|organizations|oauth|notifications|payments) ;;
-            *) core_env_error 'VOX_PLUGINS contains an unknown plugin ID.' ;;
+            *) core_error 'VOX_PLUGINS contains an unknown plugin ID.' ;;
         esac
-        [[ ! ${plugins[$plugin]+set} ]] || core_env_error "VOX_PLUGINS lists $plugin more than once."
+        [[ ! ${plugins[$plugin]+set} ]] || core_error "VOX_PLUGINS lists $plugin more than once."
         plugins[$plugin]=1
     done
     if [[ ( ${plugins[shared-agents]+set} || ${plugins[payments]+set} ) && ! ${plugins[credits]+set} ]]; then
-        core_env_error 'The shared-agents and payments plugins require credits in VOX_PLUGINS.'
+        core_error 'The shared-agents and payments plugins require credits in VOX_PLUGINS.'
     fi
 
     printf 'Vox Core env file passed preflight: %s\n' "$file"
+    if [[ "$action" = vox ]]; then
+        deploy_core "$file" "$((10#$port))" "$version" "$network"
+    fi
 )
 
 print_manual_download_instructions() {
@@ -221,7 +278,7 @@ self_update() (
     fi
     mv -f -- "$update_tmp" "$script_path"
     echo "Updated script: $script_path"
-    echo "No containers were changed. Run '$0 vox_agent' to install or upgrade agents."
+    echo "Run '$0 --help' for deployment commands."
 )
 
 manager_command=vox_agent
@@ -237,15 +294,9 @@ case "${1:-}" in
         exit 0
         ;;
     vox)
+        manager_command=vox
         shift
-        case "${1:-}" in
-            check-env) manager_command=check_core_env; shift ;;
-            -h|--help) usage; print_manual_download_instructions; exit 0 ;;
-            *)
-                echo "Error: Vox server installation/upgrade is not supported yet. Use '$0 vox check-env' to validate the Core env file." >&2
-                exit 2
-                ;;
-        esac
+        if [ "${1:-}" = check-env ]; then manager_command=check-env; shift; fi
         ;;
     vox_agent)
         shift
@@ -266,7 +317,7 @@ manager_force=""
 while [ "$#" -gt 0 ]; do
     case "$1" in
         --force)
-            if [ "$manager_command" = check_core_env ]; then
+            if [ "$manager_command" != vox_agent ]; then
                 echo "Error: --force is only supported by vox_agent." >&2
                 exit 2
             fi
@@ -278,7 +329,11 @@ while [ "$#" -gt 0 ]; do
             shift
             ;;
         --version|--version=*)
-            echo "Error: --version is not supported; set EVAL_VERSION and CLASH_VERSION in the env file." >&2
+            if [ "$manager_command" = vox_agent ]; then
+                echo "Error: --version is not supported; set EVAL_VERSION and CLASH_VERSION in the env file." >&2
+            else
+                echo "Error: --version is not supported; set VOX_CORE_VERSION in the env file." >&2
+            fi
             usage >&2; exit 2 ;;
         --env|--env=*)
             if [ -n "$manager_env_file" ]; then
@@ -315,8 +370,8 @@ while [ "$#" -gt 0 ]; do
 done
 readonly manager_env_file manager_force
 
-if [ "$manager_command" = check_core_env ]; then
-    check_core_env "${manager_env_file:-vox-core.env}"
+if [ "$manager_command" != vox_agent ]; then
+    manage_core "${manager_env_file:-vox-core.env}" "$manager_command"
     exit 0
 fi
 
@@ -418,8 +473,7 @@ for name in vox-eval-agentd vox-clash-runner; do
     else token_name=CLASH_TOKEN; version_name=CLASH_VERSION; fi
     [ -n "${!token_name:-}" ] || continue
     selected_version="${!version_name:-latest}"
-    if [[ ! "$selected_version" =~ ^[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,127}$ &&
-          ! "$selected_version" =~ ^sha256:[a-f0-9]{64}$ ]]; then
+    if ! valid_image_version "$selected_version"; then
         env_config_error "$version_name must be a Docker image tag or sha256 manifest digest, not a full image URL. No containers were changed."
     fi
     image_versions[$name]="$selected_version"

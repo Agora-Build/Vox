@@ -741,7 +741,7 @@ node dist/migrate.cjs
 
 Vox itself is one container, but a full deployment also runs:
 
-- **Eval agents** — run the evals, on hosts in each region. Install and upgrade with `scripts/vox-manager.sh [vox_agent] [--env env-file]` (reads `EVAL_TOKEN` and `VOX_SERVER` from an env file; see the README). With no arguments, it uses `vox_agent`, `latest`, and `.env` in the current working directory. Use `scripts/vox-manager.sh self` to update only the local script; it does not read the env file, require Docker or change running containers. `vox` server management is reserved and fails explicitly as unsupported. Agents also run **Tools → Analyze** (uploaded recordings): an agent takes those only once it reports the `analyze` capability, which the agent image does from the release that added Analyze. Upgrade the public agents with that release, or uploads stay queued and fail after 24 hours. `vox-manager.sh` also detects the host's network link (wifi/ethernet/cellular) and passes it to the container as `VOX_LINK_TYPE` — a container only sees its own veth, not the host's NIC, so this is how `link` is reported at all for a Dockerized agent. Set `VOX_LINK_TYPE` by hand only for an agent not upgraded through that script (e.g. a manual `docker run`); an unrecognized value is ignored, not an error. The value is baked into the container when `vox-manager.sh` creates it and is refreshed only when the script recreates the container — after a host changes its link (e.g. moves from Ethernet to Wi-Fi or a cellular modem), re-run `vox-manager.sh`, or set `VOX_LINK_TYPE` by hand. Without it, a containerized agent reports no `link` at all: inside the container the default route is a virtual veth with nothing behind it to detect.
+- **Eval agents** — run the evals, on hosts in each region. Install and upgrade with `scripts/vox-manager.sh [vox_agent] [--env env-file]` (reads `EVAL_TOKEN` and `VOX_SERVER` from an env file; see the README). With no arguments, it uses `vox_agent`, `latest`, and `.env` in the current working directory. Use `scripts/vox-manager.sh self` to update only the local script; it does not read the env file, require Docker or change running containers. Agents also run **Tools → Analyze** (uploaded recordings): an agent takes those only once it reports the `analyze` capability, which the agent image does from the release that added Analyze. Upgrade the public agents with that release, or uploads stay queued and fail after 24 hours. `vox-manager.sh` also detects the host's network link (wifi/ethernet/cellular) and passes it to the container as `VOX_LINK_TYPE` — a container only sees its own veth, not the host's NIC, so this is how `link` is reported at all for a Dockerized agent. Set `VOX_LINK_TYPE` by hand only for an agent not upgraded through that script (e.g. a manual `docker run`); an unrecognized value is ignored, not an error. The value is baked into the container when `vox-manager.sh` creates it and is refreshed only when the script recreates the container — after a host changes its link (e.g. moves from Ethernet to Wi-Fi or a cellular modem), re-run `vox-manager.sh`, or set `VOX_LINK_TYPE` by hand. Without it, a containerized agent reports no `link` at all: inside the container the default route is a virtual veth with nothing behind it to detect.
 - **Auth-session broker** and **REST broker** — sidecars (Dockerfile targets `broker` and `rest-broker` in `vox_eval_agentd/Dockerfile`) that log in to target sites and make API calls on behalf of evals, so credentials never reach an eval agent. Each registers with Vox using `VOX_CORE_URL` and a `BROKER_REG_TOKEN` minted in **Console → Brokers**, and must be reachable only on the internal network. `BROKER_ADVERTISE_URL` is the address **Vox** uses to call the broker, so it must resolve from the Vox container: on Coolify that is the broker's network alias, not its application UUID. Vox checks it when the broker registers and every minute after; **Console → Brokers** shows the result in the **From Core** column, with the reason when it can't connect.
 
 ### Selecting an agent image / rollback
@@ -900,18 +900,22 @@ and Docker mapping, so changing the new configuration does not break idle checks
 
 The Dockerfile works with any Docker-based platform. The key differences are how you configure environment variables and networking.
 
-### Check a Core env file before launch
+### Deploy Core with vox-manager.sh
 
-For a Linux Docker deployment using the existing Vox database, validate the env file
-before passing it to `docker run --env-file`.
+Place the production settings in `vox-core.env`. For a migration, keep the
+existing encryption key, session secret, plugin list, and integration settings.
+Drain and stop the old Core before starting this one. Use the final database
+restore if the source accepted writes after the earlier backup.
 
 ```bash
-chmod 600 "$HOME/vox-core.env"
-./scripts/vox-manager.sh vox check-env --env "$HOME/vox-core.env"
+chmod 600 vox-core.env
+./scripts/vox-manager.sh vox
 ```
 
-Without `--env`, the command checks `vox-core.env` in the current directory.
-It accepts `0600` and read-only `0400` files with literal `KEY=value` entries.
+Both `vox` and `vox check-env` use `vox-core.env` in the current directory.
+Use `--env "$HOME/vox-core.env"` for another location. Run `vox check-env` for
+the local validation alone. The commands accept `0600` and read-only `0400`
+files with literal `KEY=value` entries.
 Docker preserves quotes in values. The checker requires `DATABASE_URL`,
 `SESSION_SECRET` (32 characters or more), `INIT_CODE` (16 characters or more),
 `NODE_ENV=production`, `APP_URL` (the public HTTPS origin), and the 64-digit hex
@@ -920,9 +924,21 @@ Docker preserves quotes in values. The checker requires `DATABASE_URL`,
 storage, include `S3_ENDPOINT`, `S3_BUCKET`, `S3_ACCESS_KEY_ID`, and
 `S3_SECRET_ACCESS_KEY`.
 
-For a migration, carry over the existing encryption key, session secret, and
-plugin list. The preflight checks local settings without contacting PostgreSQL
-or printing env values. After launch, check `/api/health` and `/api/plugins`.
+The deploy command creates `vox-core` from `ghcr.io/agora-build/vox:latest`.
+Set `VOX_CORE_VERSION` to a tag or manifest digest to use a specific image.
+The container joins the existing `vox-private` network by default. Set
+`VOX_CORE_NETWORK` if your PostgreSQL container uses another network. For a
+database container named `vox-db`, use `vox-db:5432` in `DATABASE_URL`.
+
+Core starts with Docker's `unless-stopped` restart policy and listens on
+`127.0.0.1:5000` on the host. An explicit `PORT` sets both sides of the port
+mapping. The command waits for `/api/health` and reports the local URL when
+Core and its database respond. It refuses to replace an existing `vox-core`
+container. If startup fails after Docker starts the container, inspect
+`docker logs --tail 100 vox-core`.
+
+After a successful start, verify `/api/plugins` and the configured sign-in
+providers before switching the tunnel to the new host.
 
 ### Railway
 
