@@ -26,14 +26,15 @@ export -n EVAL_TOKEN CLASH_TOKEN AGENT_TOKEN RUNNER_TOKEN
 
 usage() {
     echo "Usage: $0 [vox_agent] [--env path/to/.env] [--force]"
+    echo "       $0 vox check-env [--env path/to/vox-core.env]"
     echo "       $0 self"
-    echo "       $0 vox"
     echo ""
     echo "  vox_agent  Install, upgrade or roll back agent/runner containers (default command)."
     echo "  --env      Env file to load (default: .env in the current working directory)."
     echo "  --force    Skip health waits and confirm install/replacement; may interrupt evals or remove DialF support."
     echo "  self       Update this script from the official Vox main branch; no Docker or .env needed."
-    echo "  vox        Vox server installation/upgrade is not supported yet."
+    echo "  vox check-env  Validate the production Core env file (default: ./vox-core.env)."
+    echo "                 Core installation/upgrade is not supported yet."
     echo "  No arguments installs/upgrades vox_agent using .env in the current directory."
     echo "  EVAL_TOKEN selects eval; CLASH_TOKEN selects Clash. Missing/empty tokens leave that service untouched."
     echo "  EVAL_VERSION / CLASH_VERSION select each service's image tag or sha256 manifest digest (default: latest)."
@@ -66,6 +67,99 @@ env_config_error() {
     print_env_sample >&2
     exit 1
 }
+
+core_env_error() {
+    printf 'Error: %s\n' "$1" >&2
+    exit 1
+}
+
+check_core_env() (
+    set +x
+    local file="$1" mode line key plugin port line_number=0
+    local -A config=() plugins=()
+    local -a missing=() plugin_ids=()
+    local origin_pattern='^https?://([[:alnum:]_.-]+|\[[0-9a-fA-F:.]+\])(:[0-9]{1,5})?/?$'
+
+    [[ -f "$file" && -r "$file" ]] || core_env_error "Core env file must be a readable regular file: $file"
+    mode=$(stat -Lc '%a' -- "$file") || core_env_error "Cannot read permissions for $file"
+    case "$mode" in
+        400|600) ;;
+        *)
+            printf 'Error: Core env file has mode %s. Use 0600 or 0400. Run chmod 600 -- %q\n' "$mode" "$file" >&2
+            exit 1
+            ;;
+    esac
+
+    # Docker --env-file treats values literally, including quotes and spaces.
+    while IFS= read -r line || [[ -n "$line" ]]; do
+        ((line_number += 1))
+        line=${line%$'\r'}
+        if ((line_number == 1)); then line=${line#$'\xef\xbb\xbf'}; fi
+        line=${line#"${line%%[![:space:]]*}"}
+        [[ -z "$line" || "$line" = \#* ]] && continue
+        if [[ ! "$line" =~ ^([a-zA-Z_][a-zA-Z0-9_]*)=(.*)$ ]]; then
+            core_env_error "Core env line $line_number must use KEY=value."
+        fi
+        key=${BASH_REMATCH[1]}
+        [[ ! ${config[$key]+set} ]] || core_env_error "Duplicate Core setting $key on line $line_number."
+        config[$key]=${BASH_REMATCH[2]}
+    done < "$file"
+
+    for key in DATABASE_URL SESSION_SECRET INIT_CODE NODE_ENV APP_URL CREDENTIAL_ENCRYPTION_KEY; do
+        [[ ${config[$key]:-} =~ [^[:space:]] ]] || missing+=("$key")
+    done
+    [[ ${config[VOX_PLUGINS]+set} ]] || missing+=(VOX_PLUGINS)
+
+    if [[ -n ${config[S3_ENDPOINT]:-}${config[S3_BUCKET]:-}${config[S3_ACCESS_KEY_ID]:-}${config[S3_SECRET_ACCESS_KEY]:-} ]]; then
+        for key in S3_ENDPOINT S3_BUCKET S3_ACCESS_KEY_ID S3_SECRET_ACCESS_KEY; do
+            [[ ${config[$key]:-} =~ [^[:space:]] ]] || missing+=("$key")
+        done
+    fi
+    if [[ -n ${config[VOX_CORE_INTERNAL_URL]:-} && -z ${config[VOX_CORE_ROUTING_SECRET]:-} ]]; then
+        missing+=(VOX_CORE_ROUTING_SECRET)
+    fi
+    ((${#missing[@]} == 0)) || core_env_error "Missing Core settings: ${missing[*]}"
+
+    [[ ${config[DATABASE_URL]} =~ ^postgres(ql)?://[^[:space:]\<\>]+$ ]] \
+        || core_env_error 'DATABASE_URL must be a PostgreSQL connection URI.'
+    [[ ${config[NODE_ENV]} = production ]] || core_env_error 'NODE_ENV must be production.'
+    [[ ${config[APP_URL]} =~ $origin_pattern ]] || core_env_error 'APP_URL must be the public HTTP(S) origin.'
+    [[ ${config[CREDENTIAL_ENCRYPTION_KEY]} =~ ^[0-9a-fA-F]{64}$ ]] \
+        || core_env_error 'CREDENTIAL_ENCRYPTION_KEY must contain 64 hexadecimal characters.'
+    [[ ${config[SESSION_SECRET]} != your-session-secret-change-in-production ]] \
+        || core_env_error 'SESSION_SECRET contains the example placeholder.'
+    [[ ${config[INIT_CODE]} != your-init-code-here ]] || core_env_error 'INIT_CODE contains the example placeholder.'
+
+    port=${config[PORT]:-5000}
+    if [[ ! "$port" =~ ^[0-9]{1,5}$ ]] || ((10#$port < 1 || 10#$port > 65535)); then
+        core_env_error 'PORT must be an integer from 1 to 65535.'
+    fi
+    if [[ -n ${config[VOX_CORE_INTERNAL_URL]:-} ]]; then
+        [[ ${config[VOX_CORE_INTERNAL_URL]} =~ $origin_pattern ]] \
+            || core_env_error 'VOX_CORE_INTERNAL_URL must be an HTTP(S) origin.'
+        ((${#config[VOX_CORE_ROUTING_SECRET]} >= 32)) \
+            || core_env_error 'VOX_CORE_ROUTING_SECRET must contain at least 32 characters.'
+    fi
+
+    IFS=, read -r -a plugin_ids <<< "${config[VOX_PLUGINS]}"
+    for plugin in "${plugin_ids[@]}"; do
+        plugin=${plugin#"${plugin%%[![:space:]]*}"}
+        plugin=${plugin%"${plugin##*[![:space:]]}"}
+        # The standalone manager uses the Core plugin IDs in plugins/index.ts.
+        case "$plugin" in
+            '') continue ;;
+            sample|credits|shared-agents|organizations|oauth|notifications|payments) ;;
+            *) core_env_error 'VOX_PLUGINS contains an unknown plugin ID.' ;;
+        esac
+        [[ ! ${plugins[$plugin]+set} ]] || core_env_error "VOX_PLUGINS lists $plugin more than once."
+        plugins[$plugin]=1
+    done
+    if [[ ( ${plugins[shared-agents]+set} || ${plugins[payments]+set} ) && ! ${plugins[credits]+set} ]]; then
+        core_env_error 'The shared-agents and payments plugins require credits in VOX_PLUGINS.'
+    fi
+
+    printf 'Vox Core env file passed preflight: %s\n' "$file"
+)
 
 print_manual_download_instructions() {
     printf '%s\n' \
@@ -118,6 +212,7 @@ self_update() (
     echo "No containers were changed. Run '$0 vox_agent' to install or upgrade agents."
 )
 
+manager_command=vox_agent
 case "${1:-}" in
     -h|--help|help)
         usage
@@ -130,8 +225,15 @@ case "${1:-}" in
         exit 0
         ;;
     vox)
-        echo "Error: Vox server installation/upgrade ('vox') is not supported yet." >&2
-        exit 2
+        shift
+        case "${1:-}" in
+            check-env) manager_command=check_core_env; shift ;;
+            -h|--help) usage; print_manual_download_instructions; exit 0 ;;
+            *)
+                echo "Error: Vox server installation/upgrade is not supported yet. Use '$0 vox check-env' to validate the Core env file." >&2
+                exit 2
+                ;;
+        esac
         ;;
     vox_agent)
         shift
@@ -152,6 +254,10 @@ manager_force=""
 while [ "$#" -gt 0 ]; do
     case "$1" in
         --force)
+            if [ "$manager_command" = check_core_env ]; then
+                echo "Error: --force is only supported by vox_agent." >&2
+                exit 2
+            fi
             if [ -n "$manager_force" ]; then
                 echo "Error: --force may only be specified once." >&2
                 usage >&2; exit 2
@@ -196,6 +302,11 @@ while [ "$#" -gt 0 ]; do
     esac
 done
 readonly manager_env_file manager_force
+
+if [ "$manager_command" = check_core_env ]; then
+    check_core_env "${manager_env_file:-vox-core.env}"
+    exit 0
+fi
 
 WAIT_TIMEOUT=300  # 5 minutes
 POLL_INTERVAL=10

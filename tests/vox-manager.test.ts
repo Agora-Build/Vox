@@ -92,6 +92,94 @@ exec /bin/bash "$@"
 
 afterEach(() => { fs.rmSync(dir, { recursive: true, force: true }); });
 
+describe("Core env preflight", () => {
+  const coreEnv = [
+    "DATABASE_URL=postgresql://vox:fixture-password@vox-db:5432/vox",
+    "SESSION_SECRET=fixture-session-secret",
+    "INIT_CODE=fixture-init-code",
+    "NODE_ENV=production",
+    "APP_URL=https://vox.example.test",
+    `CREDENTIAL_ENCRYPTION_KEY=${"a".repeat(64)}`,
+    "VOX_PLUGINS=credits, shared-agents, organizations, oauth, notifications, payments",
+  ].join("\n");
+
+  function writeCoreEnv(contents = coreEnv, mode = 0o600, name = "vox-core.env") {
+    const envFile = path.join(dir, name);
+    fs.writeFileSync(envFile, contents, { mode });
+    return envFile;
+  }
+
+  it("validates the default file with literal values, CRLF and no final newline", () => {
+    writeCoreEnv(`${coreEnv}\nSESSION_LABEL=$(touch "$VM_EXECUTED")`.replaceAll("\n", "\r\n"));
+    const result = run(["vox", "check-env"]);
+    expect(result.status).toBe(0);
+    expect(result.out).toContain("passed preflight");
+    expect(result.out).not.toMatch(/fixture-password|fixture-session-secret|fixture-init-code|VM_EXECUTED/);
+    expect(result.calls).toBe("");
+    expect(fs.existsSync(executed)).toBe(false);
+  });
+
+  it("accepts a read-only file with an explicit empty plugin list", () => {
+    const envFile = writeCoreEnv(coreEnv.replace(/VOX_PLUGINS=.*/, "VOX_PLUGINS="), 0o400, "core config.env");
+    const result = run(["vox", "check-env", "--env", envFile]);
+    expect(result.status).toBe(0);
+    expect(result.calls).toBe("");
+  });
+
+  it("reports missing settings even when exported by the host", () => {
+    writeCoreEnv("NODE_ENV=production");
+    const result = run(["vox", "check-env"], { env: { SESSION_SECRET: "inherited-secret" } });
+    expect(result.status).toBe(1);
+    expect(result.out).toContain("Missing Core settings: DATABASE_URL SESSION_SECRET INIT_CODE APP_URL CREDENTIAL_ENCRYPTION_KEY VOX_PLUGINS");
+    expect(result.out).not.toContain("inherited-secret");
+    expect(result.calls).toBe("");
+  });
+
+  it("rejects group-readable files and leaves permissions as set", () => {
+    const envFile = writeCoreEnv(coreEnv, 0o640);
+    fs.chmodSync(envFile, 0o640);
+    const result = run(["vox", "check-env"]);
+    expect(result.status).toBe(1);
+    expect(result.out).toContain("chmod 600");
+    expect(fs.statSync(envFile).mode & 0o777).toBe(0o640);
+    expect(result.calls).toBe("");
+  });
+
+  it.each([
+    ['touch "$VM_EXECUTED"', "must use KEY=value"],
+    ["export NODE_ENV=production", "must use KEY=value"],
+    ["SESSION_SECRET=another-value", "Duplicate Core setting SESSION_SECRET"],
+    ["PORT=65536", "PORT must be an integer"],
+    ["S3_BUCKET=vox-artifacts", "S3_ENDPOINT S3_ACCESS_KEY_ID S3_SECRET_ACCESS_KEY"],
+    ["VOX_CORE_INTERNAL_URL=http://core-a:5000", "Missing Core settings: VOX_CORE_ROUTING_SECRET"],
+  ])("rejects an invalid assignment or configuration (%s)", (line, message) => {
+    writeCoreEnv(`${coreEnv}\n${line}\n`);
+    const result = run(["vox", "check-env"]);
+    expect(result.status).toBe(1);
+    expect(result.out).toContain(message);
+    expect(result.out).not.toContain("another-value");
+    expect(result.calls).toBe("");
+    expect(fs.existsSync(executed)).toBe(false);
+  });
+
+  it.each([
+    ["DATABASE_URL", "mysql://secret-value@db/vox", "PostgreSQL connection URI"],
+    ["DATABASE_URL", "postgresql://vox:<VOX_DB_PASSWORD>@vox-db:5432/vox", "PostgreSQL connection URI"],
+    ["NODE_ENV", "development", "must be production"],
+    ["APP_URL", "https://vox.example.test/console", "the public HTTP(S) origin"],
+    ["CREDENTIAL_ENCRYPTION_KEY", "secret-value", "64 hexadecimal characters"],
+    ["VOX_PLUGINS", "payments", "require credits"],
+    ["VOX_PLUGINS", "secret-value", "unknown plugin ID"],
+  ])("rejects an invalid %s value without echoing it", (key, value, message) => {
+    writeCoreEnv(coreEnv.replace(new RegExp(`^${key}=.*$`, "m"), `${key}=${value}`));
+    const result = run(["vox", "check-env"]);
+    expect(result.status).toBe(1);
+    expect(result.out).toContain(message);
+    expect(result.out).not.toContain("secret-value");
+    expect(result.calls).toBe("");
+  });
+});
+
 describe("management command dispatch", () => {
   it("ships only the standalone manager, without a compatibility launcher", () => {
     expect(fs.existsSync(SCRIPT)).toBe(true);
