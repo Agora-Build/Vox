@@ -92,7 +92,7 @@ exec /bin/bash "$@"
 
 afterEach(() => { fs.rmSync(dir, { recursive: true, force: true }); });
 
-describe("Core env preflight", () => {
+describe("Core deployment and env preflight", () => {
   const coreEnv = [
     "DATABASE_URL=postgresql://vox:fixture-password@vox-db:5432/vox",
     "SESSION_SECRET=fixture-session-secret-for-preflight",
@@ -108,6 +108,107 @@ describe("Core env preflight", () => {
     fs.writeFileSync(envFile, contents, { mode });
     return envFile;
   }
+
+  function mockCoreDeployment() {
+    fs.writeFileSync(path.join(dir, "bin", "docker"), `#!/bin/bash
+echo "docker $*" >> "$VM_LOG"
+case "$1 \${2:-}" in
+  'container inspect')
+    if [ "$3" = vox-core ]; then test -n "\${VM_CORE_EXISTS:-}"; exit $?; fi
+    if [ -f "$VM_LOG.updated-state" ]; then cat "$VM_LOG.updated-state"
+    else printf '%s\\n' "\${VM_CORE_STATE:-running}"; fi ;;
+  'network inspect')
+    test -z "\${VM_CORE_NETWORK_FAIL:-}" || exit 1
+    echo "\${VM_CORE_PUBLISH_ENABLED:-true}" ;;
+  'create --quiet')
+    while [ "$#" -gt 0 ]; do
+      if [ "$1" = --env-file ]; then test -r "$2" || exit 97; break; fi
+      shift
+    done
+    echo core-container-id ;;
+  'container start') test -z "\${VM_CORE_START_FAIL:-}" ;;
+  'container update')
+    test "$5" = core-container-id || exit 98
+    if [ -n "\${VM_CORE_UPDATED_STATE:-}" ]; then printf '%s\\n' "$VM_CORE_UPDATED_STATE" > "$VM_LOG.updated-state"; fi ;;
+  'container rm') test "$3" = core-container-id ;;
+  *) exit 99 ;;
+esac
+`, { mode: 0o755 });
+    fs.writeFileSync(path.join(dir, "bin", "curl"), '#!/bin/bash\necho "curl $*" >> "$VM_LOG"\n', { mode: 0o755 });
+  }
+
+  it("creates, starts and checks Core with the default env file", () => {
+    mockCoreDeployment();
+    writeCoreEnv((coreEnv + '\nLITERAL=$(touch "$VM_EXECUTED")').replaceAll("\n", "\r\n"));
+    const result = run(["vox"]);
+    expect(result.status).toBe(0);
+    expect(result.calls).toContain("--name vox-core --network vox-private --env-file vox-core.env --publish 127.0.0.1:5000:5000 ghcr.io/agora-build/vox:latest");
+    expect(result.calls).toContain("docker container start core-container-id");
+    expect(result.calls).toContain("http://127.0.0.1:5000/api/health");
+    expect(result.calls).toMatch(/curl [^\n]+\/api\/health\ndocker container update --restart unless-stopped core-container-id/);
+    expect(result.out).toContain("Vox Core is ready at http://127.0.0.1:5000");
+    expect(result.calls + result.out).not.toContain("fixture-password");
+    expect(fs.existsSync(executed)).toBe(false);
+  });
+
+  it("uses the selected env path, network, port and image digest", () => {
+    mockCoreDeployment();
+    const digest = `sha256:${"a".repeat(64)}`;
+    const envFile = writeCoreEnv(`${coreEnv}\nPORT=05001\nVOX_CORE_NETWORK=app-db\nVOX_CORE_VERSION=${digest}`, 0o600, "core config.env");
+    const result = run(["vox", "--env", envFile]);
+    expect(result.status).toBe(0);
+    expect(result.calls).toContain(`--network app-db --env-file ${envFile} --publish 127.0.0.1:5001:5001 ghcr.io/agora-build/vox@${digest}`);
+    expect(result.calls).toContain("http://127.0.0.1:5001/api/health");
+  });
+
+  it.each([
+    ["VM_CORE_EXISTS", "already exists"],
+    ["VM_CORE_NETWORK_FAIL", "Check the Docker network vox-private"],
+  ])("stops before creating the container when %s is set", (variable, message) => {
+    mockCoreDeployment();
+    writeCoreEnv();
+    const result = run(["vox"], { env: { [variable]: "1" } });
+    expect(result.status).toBe(1);
+    expect(result.out).toContain(message);
+    expect(result.calls).not.toMatch(/docker (create|container start|container rm)/);
+  });
+
+  it("removes only the new container if Docker cannot start it", () => {
+    mockCoreDeployment();
+    writeCoreEnv();
+    const result = run(["vox"], { env: { VM_CORE_START_FAIL: "1" } });
+    expect(result.status).toBe(1);
+    expect(result.out).toContain("Could not start vox-core");
+    expect(result.calls).toContain("docker container rm core-container-id");
+  });
+
+  it("rejects a network where Docker disables port publishing", () => {
+    mockCoreDeployment();
+    writeCoreEnv();
+    const result = run(["vox"], { env: { VM_CORE_PUBLISH_ENABLED: "false" } });
+    expect(result.status).toBe(1);
+    expect(result.out).toContain("requires a Docker network with loopback port publishing");
+    expect(result.calls).not.toContain("docker create");
+  });
+
+  it("reports failure if Core stops while the restart policy is set", () => {
+    mockCoreDeployment();
+    writeCoreEnv();
+    const result = run(["vox"], { env: { VM_CORE_UPDATED_STATE: "exited" } });
+    expect(result.status).toBe(1);
+    expect(result.out).toContain("Vox Core is exited");
+    expect(result.out).not.toContain("is ready");
+  });
+
+  it.each(["exited", "restarting"])("reports an early startup failure when Core is %s", (state) => {
+    mockCoreDeployment();
+    writeCoreEnv();
+    const result = run(["vox"], { env: { VM_CORE_STATE: state } });
+    expect(result.status).toBe(1);
+    expect(result.out).toContain(`Vox Core is ${state}`);
+    expect(result.out).toContain("docker logs --tail 100 vox-core");
+    expect(result.calls).not.toMatch(/docker container (rm|update)/);
+  });
 
   it("validates the default file with literal values, CRLF and no final newline", () => {
     writeCoreEnv(`${coreEnv}\nSESSION_LABEL=$(touch "$VM_EXECUTED")`.replaceAll("\n", "\r\n"));
@@ -173,6 +274,8 @@ describe("Core env preflight", () => {
     ["export NODE_ENV=production", "must use KEY=value"],
     ["SESSION_SECRET=another-value", "Duplicate Core setting SESSION_SECRET"],
     ["PORT=65536", "PORT must be an integer"],
+    ["VOX_CORE_VERSION=other/repo:latest", "VOX_CORE_VERSION must be"],
+    ["VOX_CORE_NETWORK=two words", "VOX_CORE_NETWORK must be"],
     ["S3_BUCKET=vox-artifacts", "S3_ENDPOINT S3_ACCESS_KEY_ID S3_SECRET_ACCESS_KEY"],
     ["VOX_CORE_INTERNAL_URL=http://core-a:5000", "Missing Core settings: VOX_CORE_ROUTING_SECRET"],
   ])("rejects an invalid assignment or configuration (%s)", (line, message) => {
@@ -228,7 +331,7 @@ describe("management command dispatch", () => {
     expect(result.out).toContain("may interrupt evals");
     expect(result.out).toContain("current working directory");
     expect(result.out).toContain("self");
-    expect(result.out).toContain("not supported yet");
+    expect(result.out).toContain("vox check-env");
     expect(result.out.match(/Manual download/g)).toHaveLength(1);
     expect(result.out).toContain("curl -fsSL --proto '=https' --proto-redir '=https'");
     expect(result.out).toContain("-o vox-manager.sh");
@@ -238,11 +341,11 @@ describe("management command dispatch", () => {
     expect(fs.existsSync(executed)).toBe(false);
   });
 
-  it("vox rejects server operations before loading .env, downloading or checking Docker", () => {
+  it("vox requires its own env file before reading .env, downloading or checking Docker", () => {
     fs.writeFileSync(path.join(dir, "vox"), 'touch "$VM_EXECUTED"\n');
     const result = run(["vox"]);
-    expect(result.status).toBe(2);
-    expect(result.out).toContain("not supported yet");
+    expect(result.status).toBe(1);
+    expect(result.out).toContain("Core env file must be a readable regular file: vox-core.env");
     expect(result.calls).toBe("");
     expect(fs.existsSync(executed)).toBe(false);
   });
