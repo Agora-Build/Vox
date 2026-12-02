@@ -95,7 +95,7 @@ afterEach(() => { fs.rmSync(dir, { recursive: true, force: true }); });
 describe("Core env preflight", () => {
   const coreEnv = [
     "DATABASE_URL=postgresql://vox:fixture-password@vox-db:5432/vox",
-    "SESSION_SECRET=fixture-session-secret",
+    "SESSION_SECRET=fixture-session-secret-for-preflight",
     "INIT_CODE=fixture-init-code",
     "NODE_ENV=production",
     "APP_URL=https://vox.example.test",
@@ -123,6 +123,28 @@ describe("Core env preflight", () => {
     const envFile = writeCoreEnv(coreEnv.replace(/VOX_PLUGINS=.*/, "VOX_PLUGINS="), 0o400, "core config.env");
     const result = run(["vox", "check-env", "--env", envFile]);
     expect(result.status).toBe(0);
+    expect(result.calls).toBe("");
+  });
+
+  it("rejects --force for the read-only check", () => {
+    const result = run(["vox", "check-env", "--force"]);
+    expect(result.status).toBe(2);
+    expect(result.out).toContain("--force is only supported by vox_agent");
+    expect(result.calls).toBe("");
+  });
+
+  it.each([
+    ["http://core-a:5000", 0],
+    ["http://[::1]:5000", 0],
+    ["https://core-a.internal", 0],
+    ["http://172.31.4.5:5000", 0],
+    ["http://172.32.4.5:5000", 1],
+    ["https://public.example.test", 1],
+  ])("validates the replica origin %s", (origin, status) => {
+    writeCoreEnv(`${coreEnv}\nVOX_CORE_INTERNAL_URL=${origin}\nVOX_CORE_ROUTING_SECRET=${"a".repeat(32)}\n`);
+    const result = run(["vox", "check-env"]);
+    expect(result.status).toBe(status);
+    if (status === 1) expect(result.out).toContain("private HTTP(S) origin");
     expect(result.calls).toBe("");
   });
 
@@ -165,8 +187,12 @@ describe("Core env preflight", () => {
   it.each([
     ["DATABASE_URL", "mysql://secret-value@db/vox", "PostgreSQL connection URI"],
     ["DATABASE_URL", "postgresql://vox:<VOX_DB_PASSWORD>@vox-db:5432/vox", "PostgreSQL connection URI"],
+    ["SESSION_SECRET", "secret-value", "at least 32 characters"],
+    ["INIT_CODE", "secret-value", "at least 16 characters"],
     ["NODE_ENV", "development", "must be production"],
-    ["APP_URL", "https://vox.example.test/console", "the public HTTP(S) origin"],
+    ["APP_URL", "https://vox.example.test/console", "the public HTTPS origin"],
+    ["APP_URL", "https://vox.example.test:65536", "the public HTTPS origin"],
+    ["APP_URL", "http://vox.example.test", "the public HTTPS origin"],
     ["CREDENTIAL_ENCRYPTION_KEY", "secret-value", "64 hexadecimal characters"],
     ["VOX_PLUGINS", "payments", "require credits"],
     ["VOX_PLUGINS", "secret-value", "unknown plugin ID"],

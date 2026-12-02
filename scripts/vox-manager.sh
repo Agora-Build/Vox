@@ -75,10 +75,10 @@ core_env_error() {
 
 check_core_env() (
     set +x
-    local file="$1" mode line key plugin port line_number=0
+    local file="$1" mode line key plugin port hostname line_number=0
     local -A config=() plugins=()
     local -a missing=() plugin_ids=()
-    local origin_pattern='^https?://([[:alnum:]_.-]+|\[[0-9a-fA-F:.]+\])(:[0-9]{1,5})?/?$'
+    local origin_pattern='^https?://([[:alnum:]_.-]+|\[[0-9a-fA-F:.]+\])(:([0-9]{1,5}))?/?$'
 
     [[ -f "$file" && -r "$file" ]] || core_env_error "Core env file must be a readable regular file: $file"
     mode=$(stat -Lc '%a' -- "$file") || core_env_error "Cannot read permissions for $file"
@@ -123,20 +123,31 @@ check_core_env() (
     [[ ${config[DATABASE_URL]} =~ ^postgres(ql)?://[^[:space:]\<\>]+$ ]] \
         || core_env_error 'DATABASE_URL must be a PostgreSQL connection URI.'
     [[ ${config[NODE_ENV]} = production ]] || core_env_error 'NODE_ENV must be production.'
-    [[ ${config[APP_URL]} =~ $origin_pattern ]] || core_env_error 'APP_URL must be the public HTTP(S) origin.'
+    [[ ${config[APP_URL]} = https://* && ${config[APP_URL]} =~ $origin_pattern ]] &&
+        ((10#${BASH_REMATCH[3]:-0} <= 65535)) || core_env_error 'APP_URL must be the public HTTPS origin.'
     [[ ${config[CREDENTIAL_ENCRYPTION_KEY]} =~ ^[0-9a-fA-F]{64}$ ]] \
         || core_env_error 'CREDENTIAL_ENCRYPTION_KEY must contain 64 hexadecimal characters.'
     [[ ${config[SESSION_SECRET]} != your-session-secret-change-in-production ]] \
         || core_env_error 'SESSION_SECRET contains the example placeholder.'
     [[ ${config[INIT_CODE]} != your-init-code-here ]] || core_env_error 'INIT_CODE contains the example placeholder.'
+    ((${#config[SESSION_SECRET]} >= 32)) || core_env_error 'SESSION_SECRET must contain at least 32 characters.'
+    ((${#config[INIT_CODE]} >= 16)) || core_env_error 'INIT_CODE must contain at least 16 characters.'
 
     port=${config[PORT]:-5000}
     if [[ ! "$port" =~ ^[0-9]{1,5}$ ]] || ((10#$port < 1 || 10#$port > 65535)); then
         core_env_error 'PORT must be an integer from 1 to 65535.'
     fi
     if [[ -n ${config[VOX_CORE_INTERNAL_URL]:-} ]]; then
-        [[ ${config[VOX_CORE_INTERNAL_URL]} =~ $origin_pattern ]] \
-            || core_env_error 'VOX_CORE_INTERNAL_URL must be an HTTP(S) origin.'
+        local origin_error="VOX_CORE_INTERNAL_URL must be the replica's private HTTP(S) origin."
+        [[ ${config[VOX_CORE_INTERNAL_URL]} =~ $origin_pattern ]] &&
+            ((10#${BASH_REMATCH[3]:-0} <= 65535)) || core_env_error "$origin_error"
+        hostname=${BASH_REMATCH[1],,}
+        local octet='(25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])'
+        local private_ipv4="^((10|127)\.$octet|192\.168|172\.(1[6-9]|2[0-9]|3[01]))\.$octet\.$octet$"
+        local numeric_host='^([0-9]+|0x[0-9a-f]*)$'
+        [[ "$hostname" = '[::1]' || "$hostname" = *.internal || "$hostname" = *.local ||
+           "$hostname" =~ $private_ipv4 || ( "$hostname" != *[.:]* && ! "$hostname" =~ $numeric_host ) ]] \
+            || core_env_error "$origin_error"
         ((${#config[VOX_CORE_ROUTING_SECRET]} >= 32)) \
             || core_env_error 'VOX_CORE_ROUTING_SECRET must contain at least 32 characters.'
     fi
