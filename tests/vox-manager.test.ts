@@ -311,6 +311,93 @@ esac
   });
 });
 
+describe("broker deployment", () => {
+  function writeBrokerEnv(name: string, contents: string, mode = 0o600) {
+    const envFile = path.join(dir, name);
+    fs.writeFileSync(envFile, contents, { mode });
+    return envFile;
+  }
+
+  function mockBrokerDocker() {
+    fs.writeFileSync(path.join(dir, "bin", "docker"), `#!/bin/bash
+echo "docker $*" >> "$VM_LOG"
+case "$1 $2" in
+  'container inspect')
+    if [ "$3" = --format ]; then echo running
+    else test -n "\${VM_BROKER_EXISTS:-}"; fi ;;
+  'network inspect') echo "\${VM_BROKER_DRIVER:-bridge}" ;;
+  'create --quiet') echo broker-container-id ;;
+  'container start') test -z "\${VM_BROKER_START_FAIL:-}" ;;
+  'exec broker-container-id'|'container update'|'container rm') exit 0 ;;
+  *) exit 99 ;;
+esac
+`, { mode: 0o755 });
+  }
+
+  it.each([["auth-session", 8200], ["rest", 8300]])("installs %s privately with the default configuration", (type, port) => {
+    mockBrokerDocker();
+    const name = `vox-${type}-broker`;
+    writeBrokerEnv(`${name}.env`, 'BROKER_REG_TOKEN=fixture-broker-token\nLITERAL=$(touch "$VM_EXECUTED")\n');
+    const result = run(["broker", type]);
+    expect(result.status).toBe(0);
+    expect(result.calls).toContain(`--name ${name} --network vox-private --env-file ${name}.env --env VOX_CORE_URL=http://vox-core:5000 --env BROKER_ADVERTISE_URL=http://${name}:${port} --env BROKER_PORT=${port} ghcr.io/agora-build/${name}:latest`);
+    expect(result.calls).not.toContain("--publish");
+    expect(result.calls).toContain("docker container update --restart unless-stopped broker-container-id");
+    expect(result.out).toContain("Confirm registration and From Core reachability");
+    expect(result.calls + result.out).not.toContain("fixture-broker-token");
+    expect(fs.existsSync(executed)).toBe(false);
+  });
+
+  it("uses a selected env file and supports explicit broker routing and image pins", () => {
+    mockBrokerDocker();
+    const digest = `sha256:${"b".repeat(64)}`;
+    const envFile = writeBrokerEnv("rest broker.env", [
+      "BROKER_REG_TOKEN=fixture-broker-token", "VOX_BROKER_NETWORK=site-network",
+      "VOX_CORE_URL=https://core.example.test/", "BROKER_ADVERTISE_URL=http://broker.internal:9000/",
+      "BROKER_PORT=9000", `VOX_BROKER_VERSION=${digest}`,
+    ].join("\n"));
+    const result = run(["broker", "rest", "--env", envFile]);
+    expect(result.status).toBe(0);
+    expect(result.calls).toContain(`--network site-network --env-file ${envFile} --env VOX_CORE_URL=https://core.example.test --env BROKER_ADVERTISE_URL=http://broker.internal:9000 --env BROKER_PORT=9000 ghcr.io/agora-build/vox-rest-broker@${digest}`);
+  });
+
+  it.each([
+    ["BROKER_REG_TOKEN=", 0o600, "Set BROKER_REG_TOKEN"],
+    ["BROKER_REG_TOKEN=secret-value", 0o644, "chmod 600"],
+    ["BROKER_REG_TOKEN=secret-value\nVOX_CORE_URL=https://user:password@core.example.test", 0o600, "VOX_CORE_URL must be"],
+    ["BROKER_REG_TOKEN=secret-value\nBROKER_ADVERTISE_URL=https://broker.internal", 0o600, "private HTTP origin"],
+    ["BROKER_REG_TOKEN=secret-value\nBROKER_ADVERTISE_URL=http://broker.example.test", 0o600, "private HTTP origin"],
+  ])("rejects invalid broker configuration before Docker", (contents, mode, message) => {
+    const envFile = writeBrokerEnv("vox-rest-broker.env", contents, mode);
+    fs.chmodSync(envFile, mode);
+    const result = run(["broker", "rest"]);
+    expect(result.status).toBe(1);
+    expect(result.out).toContain(message);
+    expect(result.out).not.toContain("secret-value");
+    expect(result.calls).toBe("");
+  });
+
+  it.each([
+    [{ VM_BROKER_EXISTS: "1" }, "already exists"],
+    [{ VM_BROKER_DRIVER: "host" }, "keeps their ports private"],
+  ])("refuses an occupied name or a host network before creation", (env, message) => {
+    mockBrokerDocker();
+    writeBrokerEnv("vox-rest-broker.env", "BROKER_REG_TOKEN=fixture-broker-token\n");
+    const result = run(["broker", "rest"], { env });
+    expect(result.status).toBe(1);
+    expect(result.out).toContain(message);
+    expect(result.calls).not.toContain("docker create");
+  });
+
+  it("cleans up only its own container after Docker rejects start", () => {
+    mockBrokerDocker();
+    writeBrokerEnv("vox-rest-broker.env", "BROKER_REG_TOKEN=fixture-broker-token\n");
+    const result = run(["broker", "rest"], { env: { VM_BROKER_START_FAIL: "1" } });
+    expect(result.status).toBe(1);
+    expect(result.calls).toContain("docker container rm broker-container-id");
+  });
+});
+
 describe("management command dispatch", () => {
   it("ships only the standalone manager, without a compatibility launcher", () => {
     expect(fs.existsSync(SCRIPT)).toBe(true);

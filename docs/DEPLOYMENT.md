@@ -944,6 +944,32 @@ the timeout, set its restart policy with `docker update --restart unless-stopped
 After a successful start, verify `/api/plugins` and the configured sign-in
 providers before switching the tunnel to the new host.
 
+### Deploy brokers with Vox Manager
+
+Create a separate registration token for each broker in **Console > Brokers**.
+Put `BROKER_REG_TOKEN` in each broker's env file and set both files to mode 0600.
+On the Core host, deploy them with:
+
+```bash
+./scripts/vox-manager.sh broker auth-session
+./scripts/vox-manager.sh broker rest
+```
+
+The commands read `vox-auth-session-broker.env` and `vox-rest-broker.env` from
+the current directory. Use `--env` to select a different file. Both brokers
+join `vox-private` and contact Core at `http://vox-core:5000`. They advertise
+their Docker hostnames on ports 8200 (auth-session) and 8300 (REST). Docker
+keeps those ports on the container network. Use `VOX_BROKER_NETWORK`,
+`VOX_CORE_URL`, and `BROKER_ADVERTISE_URL` for a different private topology.
+If Core uses a custom port, set `VOX_CORE_URL` in both files. Set `BROKER_PORT`
+to change a broker's listening and default advertised port. Set
+`VOX_BROKER_VERSION` to pin that broker's official image by tag or digest.
+
+The manager checks that the broker's HTTP server is listening. In **Console >
+Brokers**, verify that both brokers are online and **From Core** shows them as
+reachable. For a move, stop the old broker before starting a new one with the
+same registration token so that a single instance owns its lease.
+
 ### Railway
 
 1. Connect your GitHub repo
