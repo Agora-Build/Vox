@@ -249,12 +249,14 @@ manage_core() (
 deploy_broker() (
     set +x
     local broker_type="$1" component="vox-$1-broker"
-    local file="${2:-$component.env}" port version network image core_url advertise_url driver container_id state deadline
+    local file="${2:-$component.env}" port version network image core_url advertise_url hostname driver container_id state deadline
     local -A config=()
     local origin_pattern='^https?://([[:alnum:]_.-]+|\[[0-9a-fA-F:.]+\])(:([0-9]{1,5}))?/?$'
     local advertise_error='BROKER_ADVERTISE_URL must be a private HTTP origin reachable from Core.'
     read_deployment_env "$file" Broker config
-    [[ ${config[BROKER_REG_TOKEN]:-} =~ ^[^[:space:]]+$ ]] || core_error 'Set BROKER_REG_TOKEN to a token from Console > Brokers.'
+    [[ ${config[BROKER_REG_TOKEN]:-} =~ ^[^[:space:]]+$ &&
+       ${config[BROKER_REG_TOKEN]} != *\"* && ${config[BROKER_REG_TOKEN]} != *\'* ]] \
+        || core_error 'Set BROKER_REG_TOKEN to the unquoted token from Console > Brokers.'
 
     case "$broker_type" in
         auth-session) port=${config[BROKER_PORT]:-8200} ;;
@@ -272,9 +274,15 @@ deploy_broker() (
     advertise_url=${config[BROKER_ADVERTISE_URL]:-http://$component:$port}
     [[ "$core_url" =~ $origin_pattern ]] && ((10#${BASH_REMATCH[3]:-80} >= 1 && 10#${BASH_REMATCH[3]:-80} <= 65535)) \
         || core_error 'VOX_CORE_URL must be an HTTP(S) origin.'
+    if [[ "$core_url" = http://* ]] && ! private_service_host "${BASH_REMATCH[1]}"; then
+        core_error 'VOX_CORE_URL requires HTTPS for a public Core address.'
+    fi
     [[ "$advertise_url" = http://* && "$advertise_url" =~ $origin_pattern ]] \
         && ((10#${BASH_REMATCH[3]:-80} >= 1 && 10#${BASH_REMATCH[3]:-80} <= 65535)) \
-        && private_service_host "${BASH_REMATCH[1]}" || core_error "$advertise_error"
+        || core_error "$advertise_error"
+    hostname=${BASH_REMATCH[1],,}
+    [[ "$hostname" != localhost && "$hostname" != 127.* ]] && private_service_host "$hostname" \
+        || core_error "$advertise_error"
     if [[ "$version" = sha256:* ]]; then image="ghcr.io/agora-build/$component@$version"
     else image="ghcr.io/agora-build/$component:$version"; fi
 
@@ -285,7 +293,8 @@ deploy_broker() (
     driver=$(docker network inspect --format '{{.Driver}}' -- "$network") \
         || core_error "Check the broker's Docker network $network before deploying."
     case "$driver" in
-        host|null) core_error 'Brokers require a Docker network that keeps their ports private.' ;;
+        bridge|overlay) ;;
+        *) core_error 'Brokers require a Docker bridge or overlay network to keep their ports private.' ;;
     esac
 
     printf 'Deploying %s on %s\n' "$image" "$network"

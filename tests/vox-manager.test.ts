@@ -363,10 +363,13 @@ esac
 
   it.each([
     ["BROKER_REG_TOKEN=", 0o600, "Set BROKER_REG_TOKEN"],
+    ['BROKER_REG_TOKEN="secret-value"', 0o600, "unquoted token"],
     ["BROKER_REG_TOKEN=secret-value", 0o644, "chmod 600"],
     ["BROKER_REG_TOKEN=secret-value\nVOX_CORE_URL=https://user:password@core.example.test", 0o600, "VOX_CORE_URL must be"],
+    ["BROKER_REG_TOKEN=secret-value\nVOX_CORE_URL=http://core.example.test", 0o600, "requires HTTPS"],
     ["BROKER_REG_TOKEN=secret-value\nBROKER_ADVERTISE_URL=https://broker.internal", 0o600, "private HTTP origin"],
     ["BROKER_REG_TOKEN=secret-value\nBROKER_ADVERTISE_URL=http://broker.example.test", 0o600, "private HTTP origin"],
+    ["BROKER_REG_TOKEN=secret-value\nBROKER_ADVERTISE_URL=http://127.0.0.1:8300", 0o600, "private HTTP origin"],
   ])("rejects invalid broker configuration before Docker", (contents, mode, message) => {
     const envFile = writeBrokerEnv("vox-rest-broker.env", contents, mode);
     fs.chmodSync(envFile, mode);
@@ -379,8 +382,9 @@ esac
 
   it.each([
     [{ VM_BROKER_EXISTS: "1" }, "already exists"],
-    [{ VM_BROKER_DRIVER: "host" }, "keeps their ports private"],
-  ])("refuses an occupied name or a host network before creation", (env, message) => {
+    [{ VM_BROKER_DRIVER: "host" }, "require a Docker bridge or overlay"],
+    [{ VM_BROKER_DRIVER: "macvlan" }, "require a Docker bridge or overlay"],
+  ])("refuses an occupied name or an unsuitable network before creation", (env, message) => {
     mockBrokerDocker();
     writeBrokerEnv("vox-rest-broker.env", "BROKER_REG_TOKEN=fixture-broker-token\n");
     const result = run(["broker", "rest"], { env });
