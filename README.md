@@ -289,7 +289,7 @@ Keep migration SQL plain (`CREATE TABLE`, `ALTER TABLE`); each migration runs ex
 
 Core reads `vox-core.env` by default. Set `VOX_CORE_VERSION` to pin the image or
 `VOX_CORE_NETWORK` to select the existing database network. Follow the
-[Core deployment guide](docs/DEPLOYMENT.md#deploy-core-with-vox-managersh).
+[Core deployment guide](docs/DEPLOYMENT.md#deploy-core-with-vox-manager).
 
 ### Installing / Upgrading / Rolling Back Eval Agents / Clash Runners
 

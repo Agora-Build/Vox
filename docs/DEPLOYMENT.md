@@ -900,7 +900,7 @@ and Docker mapping, so changing the new configuration does not break idle checks
 
 The Dockerfile works with any Docker-based platform. The key differences are how you configure environment variables and networking.
 
-### Deploy Core with vox-manager.sh
+### Deploy Core with Vox Manager
 
 For a first install on a Linux Docker host, place the production settings in
 `vox-core.env`. For a migration, keep the
@@ -931,13 +931,14 @@ The container joins the existing `vox-private` network by default. Set
 `VOX_CORE_NETWORK` if your PostgreSQL container uses another network. For a
 database container named `vox-db`, use `vox-db:5432` in `DATABASE_URL`.
 
-Core starts with Docker's `unless-stopped` restart policy and listens on
-`127.0.0.1:5000` on the host. An explicit `PORT` sets both sides of the port
-mapping. The command waits up to five minutes for `/api/health` and reports the
-local URL when Core and its database respond. It requires a free `vox-core`
-container name. For a startup failure, inspect `docker logs --tail 100 vox-core`.
-For a readiness timeout, use `docker logs -f vox-core` to follow migrations and
-check `/api/health` once the app is listening.
+Core listens on `127.0.0.1:5000` on the host. An explicit `PORT` sets both sides
+of the port mapping. The command waits up to five minutes for `/api/health`,
+enables Docker's `unless-stopped` restart policy, and prints the local URL. It
+requires a free `vox-core` container name. After a startup failure, inspect
+`docker logs --tail 100 vox-core`. Once you fix the cause, remove the failed
+container with `docker rm vox-core` and retry. For a readiness timeout, follow
+migration progress with `docker logs -f vox-core`. If Core becomes healthy after
+the timeout, set its restart policy with `docker update --restart unless-stopped vox-core`.
 
 After a successful start, verify `/api/plugins` and the configured sign-in
 providers before switching the tunnel to the new host.

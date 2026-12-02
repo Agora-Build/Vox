@@ -126,6 +126,7 @@ case "$1 \${2:-}" in
     done
     echo core-container-id ;;
   'container start') test -z "\${VM_CORE_START_FAIL:-}" ;;
+  'container update') test "$5" = core-container-id ;;
   'container rm') test "$3" = core-container-id ;;
   *) exit 99 ;;
 esac
@@ -138,9 +139,10 @@ esac
     writeCoreEnv(coreEnv + '\nLITERAL=$(touch "$VM_EXECUTED")');
     const result = run(["vox"]);
     expect(result.status).toBe(0);
-    expect(result.calls).toContain("--name vox-core --restart unless-stopped --network vox-private --env-file vox-core.env --publish 127.0.0.1:5000:5000 ghcr.io/agora-build/vox:latest");
+    expect(result.calls).toContain("--name vox-core --network vox-private --env-file vox-core.env --publish 127.0.0.1:5000:5000 ghcr.io/agora-build/vox:latest");
     expect(result.calls).toContain("docker container start core-container-id");
     expect(result.calls).toContain("http://127.0.0.1:5000/api/health");
+    expect(result.calls).toMatch(/curl [^\n]+\/api\/health\ndocker container update --restart unless-stopped core-container-id/);
     expect(result.out).toContain("Vox Core is ready at http://127.0.0.1:5000");
     expect(result.calls + result.out).not.toContain("fixture-password");
     expect(fs.existsSync(executed)).toBe(false);
@@ -184,7 +186,7 @@ esac
     expect(result.status).toBe(1);
     expect(result.out).toContain(`Vox Core is ${state}`);
     expect(result.out).toContain("docker logs --tail 100 vox-core");
-    expect(result.calls).not.toContain("docker container rm");
+    expect(result.calls).not.toMatch(/docker container (rm|update)/);
   });
 
   it("validates the default file with literal values, CRLF and no final newline", () => {

@@ -97,7 +97,7 @@ deploy_core() {
     esac
 
     printf 'Deploying %s on %s\n' "$image" "$network"
-    container_id=$(docker create --quiet --pull=always --name vox-core --restart unless-stopped \
+    container_id=$(docker create --quiet --pull=always --name vox-core \
         --network "$network" --env-file "$file" --publish "127.0.0.1:$port:$port" "$image") \
         || core_error 'Could not create the Vox Core container.'
     if ! docker container start "$container_id" >/dev/null; then
@@ -114,6 +114,8 @@ deploy_core() {
             exited|dead|restarting) core_error "Vox Core is $state. Check docker logs --tail 100 vox-core." ;;
             running)
                 if curl --fail --silent --noproxy '*' --max-time 2 --output /dev/null "$address/api/health"; then
+                    docker container update --restart unless-stopped "$container_id" >/dev/null \
+                        || core_error 'Core is responding. Set its restart policy with docker update --restart unless-stopped vox-core.'
                     printf 'Vox Core is ready at %s\n' "$address"
                     return 0
                 fi
