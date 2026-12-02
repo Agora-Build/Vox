@@ -193,7 +193,12 @@ Open `http://localhost:5000`.
 
 ## Deploying
 
-See **[docs/DEPLOYMENT.md](docs/DEPLOYMENT.md)**: environment variables, `VOX_PLUGINS`, Coolify and other platforms, migrations, the brokers, and a post-deploy checklist.
+See [the deployment guide](docs/DEPLOYMENT.md) for environment variables,
+`VOX_PLUGINS`, Coolify, and the post-deploy checklist. Use the
+[Vox Manager upgrade runbook](docs/DEPLOYMENT.md#upgrade-vox-with-vox-manager)
+for Core, brokers, and agents or the
+[migration runbook](docs/DEPLOYMENT.md#migrate-a-vox-deployment) to move the
+deployment to another host.
 
 Live web evaluations can expose their existing browser to the personal
 flow/credential owner who launched the job, or an owner/admin of the flow's
