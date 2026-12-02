@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # vox-manager-script: 1
 #
-# Deploy Vox Core or manage vox-eval-agentd and vox-clash-runner containers.
+# Deploy Vox Core and brokers, or manage eval agent and Clash runner containers.
 #
 # EVAL_TOKEN selects vox-eval-agentd; CLASH_TOKEN selects vox-clash-runner.
 #
@@ -28,6 +28,7 @@ usage() {
     echo "Usage: $0 [vox_agent] [--env path/to/.env] [--force]"
     echo "       $0 vox [--env path/to/vox-core.env]"
     echo "       $0 vox check-env [--env path/to/vox-core.env]"
+    echo "       $0 broker {auth-session|rest} [--env path/to/broker.env]"
     echo "       $0 self"
     echo ""
     echo "  vox_agent  Install, upgrade or roll back agent/runner containers (default command)."
@@ -36,6 +37,7 @@ usage() {
     echo "  self       Update this script from the official Vox main branch; no Docker or .env needed."
     echo "  vox        Install Core using ./vox-core.env by default, or select a file with --env."
     echo "  vox check-env  Validate the Core env file without deploying."
+    echo "  broker     Install a broker using ./vox-auth-session-broker.env or ./vox-rest-broker.env."
     echo "  No arguments installs/upgrades vox_agent using .env in the current directory."
     echo "  EVAL_TOKEN selects eval; CLASH_TOKEN selects Clash. Missing/empty tokens leave that service untouched."
     echo "  EVAL_VERSION / CLASH_VERSION select each service's image tag or sha256 manifest digest (default: latest)."
@@ -76,6 +78,19 @@ core_error() {
 
 valid_image_version() {
     [[ "$1" =~ ^[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,127}$ || "$1" =~ ^sha256:[a-f0-9]{64}$ ]]
+}
+
+private_ipv4_host() {
+    local octet='(25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])'
+    local private_ipv4="^((10|127)\.$octet|192\.168|172\.(1[6-9]|2[0-9]|3[01]))\.$octet\.$octet$"
+    [[ "$1" =~ $private_ipv4 ]]
+}
+
+private_service_host() {
+    local host="${1,,}"
+    local numeric_host='^([0-9]+|0x[0-9a-f]*)$'
+    [[ "$host" = *.internal || "$host" = *.local || ( "$host" != *[.:]* && ! "$host" =~ $numeric_host ) ]] \
+        || private_ipv4_host "$host"
 }
 
 deploy_core() {
@@ -127,19 +142,16 @@ deploy_core() {
     core_error "Timed out waiting for $address/api/health. Follow docker logs -f vox-core to check migration progress."
 }
 
-manage_core() (
-    set +x
-    local file="$1" action="$2" mode line key plugin port hostname version network line_number=0
-    local -A config=() plugins=()
-    local -a missing=() plugin_ids=()
-    local origin_pattern='^https?://([[:alnum:]_.-]+|\[[0-9a-fA-F:.]+\])(:([0-9]{1,5}))?/?$'
+read_deployment_env() {
+    local file="$1" service="$2" mode line key line_number=0
+    local -n values="$3"
 
-    [[ -f "$file" && -r "$file" ]] || core_error "Core env file must be a readable regular file: $file"
+    [[ -f "$file" && -r "$file" ]] || core_error "$service env file must be a readable regular file: $file"
     mode=$(stat -Lc '%a' -- "$file") || core_error "Cannot read permissions for $file"
     case "$mode" in
         400|600) ;;
         *)
-            printf 'Error: Core env file has mode %s. Use 0600 or 0400. Run chmod 600 -- %q\n' "$mode" "$file" >&2
+            printf 'Error: %s env file has mode %s. Use 0600 or 0400. Run chmod 600 -- %q\n' "$service" "$mode" "$file" >&2
             exit 1
             ;;
     esac
@@ -152,12 +164,21 @@ manage_core() (
         line=${line#"${line%%[![:space:]]*}"}
         [[ -z "$line" || "$line" = \#* ]] && continue
         if [[ ! "$line" =~ ^([a-zA-Z_][a-zA-Z0-9_]*)=(.*)$ ]]; then
-            core_error "Core env line $line_number must use KEY=value."
+            core_error "$service env line $line_number must use KEY=value."
         fi
         key=${BASH_REMATCH[1]}
-        [[ ! ${config[$key]+set} ]] || core_error "Duplicate Core setting $key on line $line_number."
-        config[$key]=${BASH_REMATCH[2]}
+        [[ ! ${values[$key]+set} ]] || core_error "Duplicate $service setting $key on line $line_number."
+        values[$key]=${BASH_REMATCH[2]}
     done < "$file"
+}
+
+manage_core() (
+    set +x
+    local file="$1" action="$2" key plugin port hostname version network
+    local -A config=() plugins=()
+    local -a missing=() plugin_ids=()
+    local origin_pattern='^https?://([[:alnum:]_.-]+|\[[0-9a-fA-F:.]+\])(:([0-9]{1,5}))?/?$'
+    read_deployment_env "$file" Core config
 
     for key in DATABASE_URL SESSION_SECRET INIT_CODE NODE_ENV APP_URL CREDENTIAL_ENCRYPTION_KEY; do
         [[ ${config[$key]:-} =~ [^[:space:]] ]] || missing+=("$key")
@@ -201,12 +222,7 @@ manage_core() (
         [[ ${config[VOX_CORE_INTERNAL_URL]} =~ $origin_pattern ]] &&
             ((10#${BASH_REMATCH[3]:-80} >= 1 && 10#${BASH_REMATCH[3]:-80} <= 65535)) || core_error "$origin_error"
         hostname=${BASH_REMATCH[1],,}
-        local octet='(25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])'
-        local private_ipv4="^((10|127)\.$octet|192\.168|172\.(1[6-9]|2[0-9]|3[01]))\.$octet\.$octet$"
-        local numeric_host='^([0-9]+|0x[0-9a-f]*)$'
-        [[ "$hostname" = '[::1]' || "$hostname" = *.internal || "$hostname" = *.local ||
-           "$hostname" =~ $private_ipv4 || ( "$hostname" != *[.:]* && ! "$hostname" =~ $numeric_host ) ]] \
-            || core_error "$origin_error"
+        [[ "$hostname" = '[::1]' ]] || private_service_host "$hostname" || core_error "$origin_error"
         ((${#config[VOX_CORE_ROUTING_SECRET]} >= 32)) \
             || core_error 'VOX_CORE_ROUTING_SECRET must contain at least 32 characters.'
     fi
@@ -232,6 +248,108 @@ manage_core() (
     if [[ "$action" = vox ]]; then
         deploy_core "$file" "$((10#$port))" "$version" "$network"
     fi
+)
+
+deploy_broker() (
+    set +x
+    local broker_type="$1" component="vox-$1-broker"
+    local file="${2:-$component.env}" port version network image core_url core_host advertise_url hostname driver container_id state deadline members
+    local -A config=()
+    local origin_pattern='^https?://([[:alnum:]_.-]+|\[[0-9a-fA-F:.]+\])(:([0-9]{1,5}))?/?$'
+    local advertise_error='BROKER_ADVERTISE_URL must be a private HTTP origin reachable from Core.'
+    read_deployment_env "$file" Broker config
+    [[ ${config[BROKER_REG_TOKEN]:-} =~ ^[^[:space:]]+$ &&
+       ${config[BROKER_REG_TOKEN]} != *\"* && ${config[BROKER_REG_TOKEN]} != *\'* ]] \
+        || core_error 'Set BROKER_REG_TOKEN to the unquoted token from Console > Brokers.'
+
+    case "$broker_type" in
+        auth-session) port=${config[BROKER_PORT]:-8200} ;;
+        rest) port=${config[BROKER_PORT]:-8300} ;;
+    esac
+    if [[ ! "$port" =~ ^[0-9]{1,5}$ ]] || ((10#$port < 1 || 10#$port > 65535)); then
+        core_error 'BROKER_PORT must be an integer from 1 to 65535.'
+    fi
+    port=$((10#$port))
+    version=${config[VOX_BROKER_VERSION]:-latest}
+    valid_image_version "$version" || core_error 'VOX_BROKER_VERSION must be a Docker image tag or sha256 manifest digest.'
+    network=${config[VOX_BROKER_NETWORK]:-vox-private}
+    [[ "$network" =~ ^[a-zA-Z0-9][a-zA-Z0-9_.-]*$ ]] || core_error 'VOX_BROKER_NETWORK must be a Docker network name.'
+    core_url=${config[VOX_CORE_URL]:-http://vox-core:5000}
+    advertise_url=${config[BROKER_ADVERTISE_URL]:-http://$component:$port}
+    [[ "$core_url" =~ $origin_pattern ]] && ((10#${BASH_REMATCH[3]:-80} >= 1 && 10#${BASH_REMATCH[3]:-80} <= 65535)) \
+        || core_error 'VOX_CORE_URL must be an HTTP(S) origin.'
+    core_host=${BASH_REMATCH[1],,}
+    [[ "$core_host" != localhost && "$core_host" != 127.* && "$core_host" != '[::1]' ]] \
+        || core_error 'VOX_CORE_URL must reach Core from the broker container.'
+    if [[ "$core_url" = http://* && "$core_host" != vox-core ]] && ! private_ipv4_host "$core_host"; then
+        core_error 'VOX_CORE_URL requires HTTPS unless using vox-core on the same Docker network or a private IPv4 address.'
+    fi
+    [[ "$advertise_url" = http://* && "$advertise_url" =~ $origin_pattern ]] \
+        && ((10#${BASH_REMATCH[3]:-80} >= 1 && 10#${BASH_REMATCH[3]:-80} <= 65535)) \
+        || core_error "$advertise_error"
+    hostname=${BASH_REMATCH[1],,}
+    [[ "$hostname" != localhost && "$hostname" != 127.* ]] && private_service_host "$hostname" \
+        || core_error "$advertise_error"
+    if [[ "$version" = sha256:* ]]; then image="ghcr.io/agora-build/$component@$version"
+    else image="ghcr.io/agora-build/$component:$version"; fi
+
+    command -v docker >/dev/null || core_error 'Docker is required to deploy a broker.'
+    if docker container inspect "$component" >/dev/null 2>&1; then
+        core_error "Container $component already exists. Inspect it with docker ps -a --filter name=$component."
+    fi
+    driver=$(docker network inspect --format '{{.Driver}}' -- "$network") \
+        || core_error "Check the broker's Docker network $network before deploying."
+    case "$driver" in
+        bridge|overlay) ;;
+        *) core_error 'Brokers require a Docker bridge or overlay network to keep their ports private.' ;;
+    esac
+    if [[ "$core_url" = http://* && "$core_host" = vox-core ]]; then
+        members=$(docker network inspect --format '{{range .Containers}}{{println .Name}}{{end}}' -- "$network") \
+            || core_error "Could not check whether vox-core is attached to $network."
+        [[ $'\n'"$members"$'\n' = *$'\nvox-core\n'* ]] || core_error "Attach vox-core to $network or set VOX_CORE_URL."
+    fi
+
+    printf 'Deploying %s on %s\n' "$image" "$network"
+    container_id=$(docker create --quiet --pull=always --name "$component" \
+        --network "$network" --env-file "$file" --env "VOX_CORE_URL=${core_url%/}" \
+        --env "BROKER_ADVERTISE_URL=${advertise_url%/}" --env "BROKER_PORT=$port" "$image") \
+        || core_error "Could not create $component."
+    if ! docker container start "$container_id" >/dev/null; then
+        docker container rm "$container_id" >/dev/null || true
+        core_error "Could not start $component. Fix the Docker error and retry."
+    fi
+
+    deadline=$((SECONDS + 60))
+    while ((SECONDS < deadline)); do
+        state=$(docker container inspect --format '{{.State.Status}}' "$container_id") \
+            || core_error "Could not read the state of $component."
+        case "$state" in
+            exited|dead|restarting) core_error "$component is $state. Check docker logs --tail 100 $component." ;;
+            running)
+                if docker exec "$container_id" node -e '
+                    fetch(`http://127.0.0.1:${process.argv[1]}/health`, { signal: AbortSignal.timeout(2000) })
+                        .then(res => { if (!res.ok) process.exitCode = 1; })
+                        .catch(() => { process.exitCode = 1; });
+                ' "$port" >/dev/null 2>&1; then
+                    # The broker listens before it receives the registration response.
+                    sleep 5
+                    state=$(docker container inspect --format '{{.State.Status}}' "$container_id") \
+                        || core_error "Could not confirm the state of $component."
+                    [[ "$state" = running ]] || core_error "$component is $state. Check docker logs --tail 100 $component."
+                    docker container update --restart unless-stopped "$container_id" >/dev/null \
+                        || core_error "Set the restart policy with docker update --restart unless-stopped $component."
+                    state=$(docker container inspect --format '{{.State.Status}}' "$container_id") \
+                        || core_error "Could not confirm the state of $component."
+                    [[ "$state" = running ]] || core_error "$component is $state. Check docker logs --tail 100 $component."
+                    printf '%s is listening. Confirm registration and From Core reachability in Console > Brokers.\n' "$component"
+                    return 0
+                fi
+                ;;
+        esac
+        sleep 1
+    done
+    docker container stop "$container_id" >/dev/null || true
+    core_error "Timed out waiting for $component. Check docker logs --tail 100 $component."
 )
 
 print_manual_download_instructions() {
@@ -282,10 +400,11 @@ self_update() (
     fi
     mv -f -- "$update_tmp" "$script_path"
     echo "Updated script: $script_path"
-    echo "Run '$0 --help' for deployment commands."
+    echo "Run '$0 --help' for Core, broker, and agent commands."
 )
 
 manager_command=vox_agent
+broker_type=""
 case "${1:-}" in
     -h|--help|help)
         usage
@@ -304,6 +423,15 @@ case "${1:-}" in
         ;;
     vox_agent)
         shift
+        ;;
+    broker)
+        manager_command=broker
+        shift
+        case "${1:-}" in
+            auth-session|rest) broker_type="$1"; shift ;;
+            -h|--help) usage; print_manual_download_instructions; exit 0 ;;
+            *) echo "Error: select broker auth-session or broker rest." >&2; usage >&2; exit 2 ;;
+        esac
         ;;
     ""|-*) ;;
     *)
@@ -335,6 +463,8 @@ while [ "$#" -gt 0 ]; do
         --version|--version=*)
             if [ "$manager_command" = vox_agent ]; then
                 echo "Error: --version is not supported; set EVAL_VERSION and CLASH_VERSION in the env file." >&2
+            elif [ "$manager_command" = broker ]; then
+                echo "Error: --version is not supported; set VOX_BROKER_VERSION in the env file." >&2
             else
                 echo "Error: --version is not supported; set VOX_CORE_VERSION in the env file." >&2
             fi
@@ -373,6 +503,11 @@ while [ "$#" -gt 0 ]; do
     esac
 done
 readonly manager_env_file manager_force
+
+if [ "$manager_command" = broker ]; then
+    deploy_broker "$broker_type" "$manager_env_file"
+    exit 0
+fi
 
 if [ "$manager_command" != vox_agent ]; then
     manage_core "${manager_env_file:-vox-core.env}" "$manager_command"
