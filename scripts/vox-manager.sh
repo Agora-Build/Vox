@@ -80,13 +80,17 @@ valid_image_version() {
     [[ "$1" =~ ^[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,127}$ || "$1" =~ ^sha256:[a-f0-9]{64}$ ]]
 }
 
-private_service_host() {
-    local host="${1,,}"
+private_ipv4_host() {
     local octet='(25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])'
     local private_ipv4="^((10|127)\.$octet|192\.168|172\.(1[6-9]|2[0-9]|3[01]))\.$octet\.$octet$"
+    [[ "$1" =~ $private_ipv4 ]]
+}
+
+private_service_host() {
+    local host="${1,,}"
     local numeric_host='^([0-9]+|0x[0-9a-f]*)$'
-    [[ "$host" = *.internal || "$host" = *.local || "$host" =~ $private_ipv4 ||
-       ( "$host" != *[.:]* && ! "$host" =~ $numeric_host ) ]]
+    [[ "$host" = *.internal || "$host" = *.local || ( "$host" != *[.:]* && ! "$host" =~ $numeric_host ) ]] \
+        || private_ipv4_host "$host"
 }
 
 deploy_core() {
@@ -249,7 +253,7 @@ manage_core() (
 deploy_broker() (
     set +x
     local broker_type="$1" component="vox-$1-broker"
-    local file="${2:-$component.env}" port version network image core_url advertise_url hostname driver container_id state deadline
+    local file="${2:-$component.env}" port version network image core_url core_host advertise_url hostname driver container_id state deadline members
     local -A config=()
     local origin_pattern='^https?://([[:alnum:]_.-]+|\[[0-9a-fA-F:.]+\])(:([0-9]{1,5}))?/?$'
     local advertise_error='BROKER_ADVERTISE_URL must be a private HTTP origin reachable from Core.'
@@ -274,8 +278,11 @@ deploy_broker() (
     advertise_url=${config[BROKER_ADVERTISE_URL]:-http://$component:$port}
     [[ "$core_url" =~ $origin_pattern ]] && ((10#${BASH_REMATCH[3]:-80} >= 1 && 10#${BASH_REMATCH[3]:-80} <= 65535)) \
         || core_error 'VOX_CORE_URL must be an HTTP(S) origin.'
-    if [[ "$core_url" = http://* ]] && ! private_service_host "${BASH_REMATCH[1]}"; then
-        core_error 'VOX_CORE_URL requires HTTPS for a public Core address.'
+    core_host=${BASH_REMATCH[1],,}
+    [[ "$core_host" != localhost && "$core_host" != 127.* && "$core_host" != '[::1]' ]] \
+        || core_error 'VOX_CORE_URL must reach Core from the broker container.'
+    if [[ "$core_url" = http://* && "$core_host" != vox-core ]] && ! private_ipv4_host "$core_host"; then
+        core_error 'VOX_CORE_URL requires HTTPS unless using vox-core on the same Docker network or a private IPv4 address.'
     fi
     [[ "$advertise_url" = http://* && "$advertise_url" =~ $origin_pattern ]] \
         && ((10#${BASH_REMATCH[3]:-80} >= 1 && 10#${BASH_REMATCH[3]:-80} <= 65535)) \
@@ -296,6 +303,11 @@ deploy_broker() (
         bridge|overlay) ;;
         *) core_error 'Brokers require a Docker bridge or overlay network to keep their ports private.' ;;
     esac
+    if [[ "$core_url" = http://* && "$core_host" = vox-core ]]; then
+        members=$(docker network inspect --format '{{range .Containers}}{{println .Name}}{{end}}' -- "$network") \
+            || core_error "Could not check whether vox-core is attached to $network."
+        [[ $'\n'"$members"$'\n' = *$'\nvox-core\n'* ]] || core_error "Attach vox-core to $network or set VOX_CORE_URL."
+    fi
 
     printf 'Deploying %s on %s\n' "$image" "$network"
     container_id=$(docker create --quiet --pull=always --name "$component" \
@@ -319,6 +331,11 @@ deploy_broker() (
                         .then(res => { if (!res.ok) process.exitCode = 1; })
                         .catch(() => { process.exitCode = 1; });
                 ' "$port" >/dev/null 2>&1; then
+                    # The broker listens before it receives the registration response.
+                    sleep 5
+                    state=$(docker container inspect --format '{{.State.Status}}' "$container_id") \
+                        || core_error "Could not confirm the state of $component."
+                    [[ "$state" = running ]] || core_error "$component is $state. Check docker logs --tail 100 $component."
                     docker container update --restart unless-stopped "$container_id" >/dev/null \
                         || core_error "Set the restart policy with docker update --restart unless-stopped $component."
                     state=$(docker container inspect --format '{{.State.Status}}' "$container_id") \
@@ -331,6 +348,7 @@ deploy_broker() (
         esac
         sleep 1
     done
+    docker container stop "$container_id" >/dev/null || true
     core_error "Timed out waiting for $component. Check docker logs --tail 100 $component."
 )
 

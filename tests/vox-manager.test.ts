@@ -323,15 +323,22 @@ describe("broker deployment", () => {
 echo "docker $*" >> "$VM_LOG"
 case "$1 $2" in
   'container inspect')
-    if [ "$3" = --format ]; then echo running
+    if [ "$3" = --format ]; then
+      if [ -f "$VM_LOG.broker-exited" ]; then echo exited; else echo running; fi
     else test -n "\${VM_BROKER_EXISTS:-}"; fi ;;
-  'network inspect') echo "\${VM_BROKER_DRIVER:-bridge}" ;;
+  'network inspect')
+    if [[ "$4" = *'.Containers'* ]]; then
+      if [ -z "\${VM_BROKER_MISSING_CORE:-}" ]; then echo vox-core; fi
+    else echo "\${VM_BROKER_DRIVER:-bridge}"; fi ;;
   'create --quiet') echo broker-container-id ;;
   'container start') test -z "\${VM_BROKER_START_FAIL:-}" ;;
-  'exec broker-container-id'|'container update'|'container rm') exit 0 ;;
+  'exec broker-container-id')
+    if [ -n "\${VM_BROKER_EXIT_AFTER_HEALTH:-}" ]; then touch "$VM_LOG.broker-exited"; fi ;;
+  'container update'|'container rm') exit 0 ;;
   *) exit 99 ;;
 esac
 `, { mode: 0o755 });
+    fs.writeFileSync(path.join(dir, "bin", "sleep"), "#!/bin/bash\nexit 0\n", { mode: 0o755 });
   }
 
   it.each([["auth-session", 8200], ["rest", 8300]])("installs %s privately with the default configuration", (type, port) => {
@@ -367,6 +374,8 @@ esac
     ["BROKER_REG_TOKEN=secret-value", 0o644, "chmod 600"],
     ["BROKER_REG_TOKEN=secret-value\nVOX_CORE_URL=https://user:password@core.example.test", 0o600, "VOX_CORE_URL must be"],
     ["BROKER_REG_TOKEN=secret-value\nVOX_CORE_URL=http://core.example.test", 0o600, "requires HTTPS"],
+    ["BROKER_REG_TOKEN=secret-value\nVOX_CORE_URL=http://core", 0o600, "requires HTTPS"],
+    ["BROKER_REG_TOKEN=secret-value\nVOX_CORE_URL=http://localhost:5000", 0o600, "must reach Core"],
     ["BROKER_REG_TOKEN=secret-value\nBROKER_ADVERTISE_URL=https://broker.internal", 0o600, "private HTTP origin"],
     ["BROKER_REG_TOKEN=secret-value\nBROKER_ADVERTISE_URL=http://broker.example.test", 0o600, "private HTTP origin"],
     ["BROKER_REG_TOKEN=secret-value\nBROKER_ADVERTISE_URL=http://127.0.0.1:8300", 0o600, "private HTTP origin"],
@@ -384,6 +393,7 @@ esac
     [{ VM_BROKER_EXISTS: "1" }, "already exists"],
     [{ VM_BROKER_DRIVER: "host" }, "require a Docker bridge or overlay"],
     [{ VM_BROKER_DRIVER: "macvlan" }, "require a Docker bridge or overlay"],
+    [{ VM_BROKER_MISSING_CORE: "1" }, "Attach vox-core to vox-private"],
   ])("refuses an occupied name or an unsuitable network before creation", (env, message) => {
     mockBrokerDocker();
     writeBrokerEnv("vox-rest-broker.env", "BROKER_REG_TOKEN=fixture-broker-token\n");
@@ -399,6 +409,15 @@ esac
     const result = run(["broker", "rest"], { env: { VM_BROKER_START_FAIL: "1" } });
     expect(result.status).toBe(1);
     expect(result.calls).toContain("docker container rm broker-container-id");
+  });
+
+  it("reports a broker exit after the listener answers without enabling restarts", () => {
+    mockBrokerDocker();
+    writeBrokerEnv("vox-rest-broker.env", "BROKER_REG_TOKEN=fixture-broker-token\n");
+    const result = run(["broker", "rest"], { env: { VM_BROKER_EXIT_AFTER_HEALTH: "1" } });
+    expect(result.status).toBe(1);
+    expect(result.out).toContain("vox-rest-broker is exited");
+    expect(result.calls).not.toContain("docker container update");
   });
 });
 

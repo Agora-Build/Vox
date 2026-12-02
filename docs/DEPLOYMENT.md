@@ -961,19 +961,20 @@ the current directory. Use `--env` to select a different file. Both brokers
 join `vox-private` and contact Core at `http://vox-core:5000`. They advertise
 their Docker hostnames on ports 8200 (auth-session) and 8300 (REST). Docker
 keeps those ports on the container network. Use a trusted Docker bridge or
-overlay network with `VOX_BROKER_NETWORK` for another topology. Public
-`VOX_CORE_URL` values require HTTPS. Use a private HTTP URL reachable from Core
-for `BROKER_ADVERTISE_URL`.
+overlay network with `VOX_BROKER_NETWORK` for another topology. Use HTTPS for
+`VOX_CORE_URL` except when using the attached `vox-core` container or a private
+IPv4 address. Set `BROKER_ADVERTISE_URL` to a private HTTP URL reachable from Core.
 If Core uses a custom port, set `VOX_CORE_URL` in both files. Set `BROKER_PORT`
 to change a broker's listening and default advertised port. Set
 `VOX_BROKER_VERSION` to pin that broker's official image by tag or digest.
 
-The manager checks that the broker's HTTP server is listening. In **Console >
+The manager checks that the broker's HTTP server is listening and briefly
+observes the process before enabling automatic restarts. In **Console >
 Brokers**, verify that both brokers are online and **From Core** shows them as
 reachable. For a move, stop the old broker before starting a new one with the
 same registration token so that a single instance owns its lease.
-For a failed startup, inspect the broker's logs and remove its stopped
-container before retrying.
+For a failed startup, inspect the broker's logs, stop the container if it is
+still running, and remove it before retrying.
 
 ### Railway
 
