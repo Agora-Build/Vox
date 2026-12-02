@@ -138,6 +138,7 @@ describe("Core env preflight", () => {
     ["http://[::1]:5000", 0],
     ["https://core-a.internal", 0],
     ["http://172.31.4.5:5000", 0],
+    ["http://core-a:0", 1],
     ["http://172.32.4.5:5000", 1],
     ["https://public.example.test", 1],
   ])("validates the replica origin %s", (origin, status) => {
@@ -192,6 +193,7 @@ describe("Core env preflight", () => {
     ["NODE_ENV", "development", "must be production"],
     ["APP_URL", "https://vox.example.test/console", "the public HTTPS origin"],
     ["APP_URL", "https://vox.example.test:65536", "the public HTTPS origin"],
+    ["APP_URL", "https://vox.example.test:0", "the public HTTPS origin"],
     ["APP_URL", "http://vox.example.test", "the public HTTPS origin"],
     ["CREDENTIAL_ENCRYPTION_KEY", "secret-value", "64 hexadecimal characters"],
     ["VOX_PLUGINS", "payments", "require credits"],

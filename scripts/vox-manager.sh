@@ -124,7 +124,8 @@ check_core_env() (
         || core_env_error 'DATABASE_URL must be a PostgreSQL connection URI.'
     [[ ${config[NODE_ENV]} = production ]] || core_env_error 'NODE_ENV must be production.'
     [[ ${config[APP_URL]} = https://* && ${config[APP_URL]} =~ $origin_pattern ]] &&
-        ((10#${BASH_REMATCH[3]:-0} <= 65535)) || core_env_error 'APP_URL must be the public HTTPS origin.'
+        ((10#${BASH_REMATCH[3]:-443} >= 1 && 10#${BASH_REMATCH[3]:-443} <= 65535)) \
+        || core_env_error 'APP_URL must be the public HTTPS origin.'
     [[ ${config[CREDENTIAL_ENCRYPTION_KEY]} =~ ^[0-9a-fA-F]{64}$ ]] \
         || core_env_error 'CREDENTIAL_ENCRYPTION_KEY must contain 64 hexadecimal characters.'
     [[ ${config[SESSION_SECRET]} != your-session-secret-change-in-production ]] \
@@ -140,7 +141,7 @@ check_core_env() (
     if [[ -n ${config[VOX_CORE_INTERNAL_URL]:-} ]]; then
         local origin_error="VOX_CORE_INTERNAL_URL must be the replica's private HTTP(S) origin."
         [[ ${config[VOX_CORE_INTERNAL_URL]} =~ $origin_pattern ]] &&
-            ((10#${BASH_REMATCH[3]:-0} <= 65535)) || core_env_error "$origin_error"
+            ((10#${BASH_REMATCH[3]:-80} >= 1 && 10#${BASH_REMATCH[3]:-80} <= 65535)) || core_env_error "$origin_error"
         hostname=${BASH_REMATCH[1],,}
         local octet='(25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])'
         local private_ipv4="^((10|127)\.$octet|192\.168|172\.(1[6-9]|2[0-9]|3[01]))\.$octet\.$octet$"
