@@ -177,11 +177,12 @@ esac
     expect(result.calls).toContain("docker container rm core-container-id");
   });
 
-  it("leaves the container available for diagnosis if Core exits during startup", () => {
+  it.each(["exited", "restarting"])("reports an early startup failure when Core is %s", (state) => {
     mockCoreDeployment();
     writeCoreEnv();
-    const result = run(["vox"], { env: { VM_CORE_STATE: "exited" } });
+    const result = run(["vox"], { env: { VM_CORE_STATE: state } });
     expect(result.status).toBe(1);
+    expect(result.out).toContain(`Vox Core is ${state}`);
     expect(result.out).toContain("docker logs --tail 100 vox-core");
     expect(result.calls).not.toContain("docker container rm");
   });

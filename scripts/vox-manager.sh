@@ -34,7 +34,7 @@ usage() {
     echo "  --env      Env file to load (default: .env in the current working directory)."
     echo "  --force    Skip health waits and confirm install/replacement; may interrupt evals or remove DialF support."
     echo "  self       Update this script from the official Vox main branch; no Docker or .env needed."
-    echo "  vox        Deploy Core with ./vox-core.env by default, or select a file with --env."
+    echo "  vox        Install Core using ./vox-core.env by default, or select a file with --env."
     echo "  vox check-env  Validate the Core env file without deploying."
     echo "  No arguments installs/upgrades vox_agent using .env in the current directory."
     echo "  EVAL_TOKEN selects eval; CLASH_TOKEN selects Clash. Missing/empty tokens leave that service untouched."
@@ -81,6 +81,7 @@ valid_image_version() {
 deploy_core() {
     local file="$1" port="$2" version="$3" network="$4"
     local image container_id driver state deadline address="http://127.0.0.1:$port"
+    local startup_timeout=300
     if [[ "$version" = sha256:* ]]; then image="ghcr.io/agora-build/vox@$version"
     else image="ghcr.io/agora-build/vox:$version"; fi
 
@@ -104,13 +105,13 @@ deploy_core() {
         core_error 'Could not start vox-core. Fix the Docker error and retry.'
     fi
 
-    deadline=$((SECONDS + 60))
+    deadline=$((SECONDS + startup_timeout))
     printf 'Waiting for Vox Core to finish startup at %s\n' "$address"
     while ((SECONDS < deadline)); do
         state=$(docker container inspect --format '{{.State.Status}}' "$container_id") \
             || core_error 'Could not read the Vox Core container state.'
         case "$state" in
-            exited|dead) break ;;
+            exited|dead|restarting) core_error "Vox Core is $state. Check docker logs --tail 100 vox-core." ;;
             running)
                 if curl --fail --silent --noproxy '*' --max-time 2 --output /dev/null "$address/api/health"; then
                     printf 'Vox Core is ready at %s\n' "$address"
@@ -120,7 +121,7 @@ deploy_core() {
         esac
         sleep 1
     done
-    core_error 'Vox Core did not become ready. Check docker logs --tail 100 vox-core.'
+    core_error "Timed out waiting for $address/api/health. Follow docker logs -f vox-core to check migration progress."
 }
 
 manage_core() (

@@ -284,7 +284,12 @@ Keep migration SQL plain (`CREATE TABLE`, `ALTER TABLE`); each migration runs ex
 | `./scripts/dev-local-run.sh start` | Start the local environment |
 | `./scripts/dev-local-run.sh clean-test-data --yes` | Remove leftover test data from the local database |
 | `./scripts/vox-manager.sh [vox_agent] [--env path/to/.env]` | Install, upgrade or roll back eval agent and/or clash runner containers |
+| `./scripts/vox-manager.sh vox [--env path/to/vox-core.env]` | Install Core on a Docker host with an existing Vox database |
 | `./scripts/vox-manager.sh self` | Update the management script itself, without touching containers |
+
+Core reads `vox-core.env` by default. Set `VOX_CORE_VERSION` to pin the image or
+`VOX_CORE_NETWORK` to select the existing database network. Follow the
+[Core deployment guide](docs/DEPLOYMENT.md#deploy-core-with-vox-managersh).
 
 ### Installing / Upgrading / Rolling Back Eval Agents / Clash Runners
 
@@ -312,7 +317,6 @@ EOF
 ./vox-manager.sh vox_agent --env /path/to/.env   # or a specific file
 ./vox-manager.sh vox_agent --env /path/to/.env --force # unattended; may interrupt active evaluations
 ./vox-manager.sh self                           # update this script only; no .env or Docker required
-./vox-manager.sh vox                            # reserved: Vox server management is not supported yet
 ```
 
 In a checkout, use `./scripts/vox-manager.sh` instead. Only containers with a token

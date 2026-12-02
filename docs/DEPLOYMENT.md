@@ -902,7 +902,8 @@ The Dockerfile works with any Docker-based platform. The key differences are how
 
 ### Deploy Core with vox-manager.sh
 
-Place the production settings in `vox-core.env`. For a migration, keep the
+For a first install on a Linux Docker host, place the production settings in
+`vox-core.env`. For a migration, keep the
 existing encryption key, session secret, plugin list, and integration settings.
 Drain and stop the old Core before starting this one. Use the final database
 restore if the source accepted writes after the earlier backup.
@@ -932,10 +933,11 @@ database container named `vox-db`, use `vox-db:5432` in `DATABASE_URL`.
 
 Core starts with Docker's `unless-stopped` restart policy and listens on
 `127.0.0.1:5000` on the host. An explicit `PORT` sets both sides of the port
-mapping. The command waits for `/api/health` and reports the local URL when
-Core and its database respond. It refuses to replace an existing `vox-core`
-container. If startup fails after Docker starts the container, inspect
-`docker logs --tail 100 vox-core`.
+mapping. The command waits up to five minutes for `/api/health` and reports the
+local URL when Core and its database respond. It requires a free `vox-core`
+container name. For a startup failure, inspect `docker logs --tail 100 vox-core`.
+For a readiness timeout, use `docker logs -f vox-core` to follow migrations and
+check `/api/health` once the app is listening.
 
 After a successful start, verify `/api/plugins` and the configured sign-in
 providers before switching the tunnel to the new host.
