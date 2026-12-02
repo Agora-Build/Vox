@@ -1000,8 +1000,9 @@ independently.
 Review the release's database and protocol requirements before replacing any
 component. For example, the [schema 72 rollout](#account-sessions-and-browser-assistance-schema-72)
 upgrades the auth-session broker before Core and the eval agents after Core.
-Take a PostgreSQL backup before a Core upgrade that can apply migrations. Drain
-the jobs and broker requests that use the components being replaced.
+Take a PostgreSQL backup before a Core upgrade that can apply migrations. Pull
+the selected Core and broker images before stopping the existing containers.
+Drain the jobs and broker requests that use the components being replaced.
 
 `vox_agent` handles container replacement and waits for idle agents. Run it on
 each relevant host. Core and broker commands require a free container name.
@@ -1038,8 +1039,9 @@ registration token against the active Core database.
 
 For a container rollback, stop and rename the replacement, then restore the
 previous container's service name and start it. Core applies database migrations
-on startup. Verify that the previous Core image supports the current schema
-before restarting it. If it needs the pre-upgrade database, restore that backup
+on startup. Compare `SELECT version FROM _schema_version` with the previous
+release's supported schema before restarting the old image. If it needs the
+pre-upgrade database, restore that backup
 into an empty database and recreate Core with the corresponding `DATABASE_URL`.
 Account for writes accepted since the backup before reverting the database.
 
@@ -1171,13 +1173,21 @@ finish, and stop the source Core and the brokers being moved. If Coolify manages
 the old Core, disable its autodeploy during the move. Stop any destination
 rehearsal Core and brokers too. Keep source PostgreSQL running for the dump.
 
-On the source, replace the example container, database, and role names with the
-actual values and write the final archive and checksum.
+On the source, set the container, database, and role to the actual values.
+Write the archive and checksum, then record the source schema and counts.
 
 ```bash
-umask 077
-./vox-postgres.sh dump OLD_POSTGRES_CONTAINER vox vox vox-final.dump &&
-  sha256sum vox-final.dump > vox-final.dump.sha256
+source_container=coolify-db
+source_database=vox
+source_role=coolify
+
+(
+  umask 077
+  ./vox-postgres.sh dump "$source_container" "$source_database" "$source_role" vox-final.dump &&
+    sha256sum vox-final.dump > vox-final.dump.sha256
+) &&
+  docker exec "$source_container" psql -X -U "$source_role" -d "$source_database" -v ON_ERROR_STOP=1 -c \
+    'SELECT version FROM _schema_version; SELECT count(*) FROM eval_jobs; SELECT count(*) FROM eval_results;'
 ```
 
 The archive contains application data, including credential records and plugin
@@ -1198,9 +1208,9 @@ sha256sum -c vox-final.dump.sha256 &&
   ./vox-postgres.sh restore vox-db vox_cutover vox ./vox-final.dump
 ```
 
-Run the same query on the frozen source and the restore before starting Core.
-Compare the schema version and job and result counts. Use `vox_cutover` in the
-destination command if you restored into it.
+Compare the destination schema version and job and result counts with the
+recorded source values before starting Core. Use `vox_cutover` in the command
+if you restored into it.
 
 ```bash
 docker exec vox-db psql -X -U vox -d vox -v ON_ERROR_STOP=1 -c \
@@ -1251,12 +1261,15 @@ tunnel. Configure and verify any secondary hostname separately. If the public
 route returns `502` while Core's local health endpoint responds, check the
 connector logs and the origin URL from the connector's network.
 
+Set `vox_public_host` to the deployment's public hostname.
+
 ```bash
-curl -fsS https://vox.agora.build/api/health
-curl -fsS https://vox.agora.build/api/plugins/oauth/providers
+vox_public_host=vox.example.com
+curl -fsS "https://$vox_public_host/api/health"
+curl -fsS "https://$vox_public_host/api/plugins/oauth/providers"
 ```
 
-Use the deployment's public hostname in those checks. Sign in, play a restored
+Sign in, play a restored
 recording, and run a test evaluation. Verify that the agents reconnect and both
 brokers show as online and reachable **From Core** in **Console > Brokers**.
 Resume schedules after verification. Before the destination accepts production
