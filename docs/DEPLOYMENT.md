@@ -1,6 +1,9 @@
 # Deployment Guide
 
-This guide covers deploying Vox to production using Coolify (what vox.agora.build runs on), or any Docker-based hosting platform (Railway, Render, CapRover, etc.).
+This guide covers deploying Vox with Docker, Coolify, and other hosting platforms.
+For an existing Docker deployment, follow the
+[upgrade runbook](#upgrade-vox-with-vox-manager) or the
+[host migration runbook](#migrate-a-vox-deployment).
 
 ## Account Sessions And Browser Assistance (Schema 72)
 
@@ -976,6 +979,70 @@ same registration token so that a single instance owns its lease.
 For a failed startup, inspect the broker's logs, stop the container if it is
 still running, and remove it before retrying.
 
+### Upgrade Vox with Vox Manager
+
+Run these commands from the directory that contains `vox-manager.sh` and the
+env files. From a repository checkout, use `./scripts/vox-manager.sh` instead.
+Update the manager on each host with `./vox-manager.sh self`.
+
+| Service | Manager command | Default env file | Image version setting |
+|---------|-----------------|------------------|-----------------------|
+| Core | `./vox-manager.sh vox` | `vox-core.env` | `VOX_CORE_VERSION` |
+| Auth-session broker | `./vox-manager.sh broker auth-session` | `vox-auth-session-broker.env` | `VOX_BROKER_VERSION` |
+| REST broker | `./vox-manager.sh broker rest` | `vox-rest-broker.env` | `VOX_BROKER_VERSION` |
+| Eval agent and Clash runner | `./vox-manager.sh vox_agent` | `.env` | `EVAL_VERSION`, `CLASH_VERSION` |
+
+Use `--env` for a different file. Each version setting accepts an official image
+tag or `sha256:` manifest digest and defaults to `latest`. Pin the versions for
+the release you intend to run. The two broker files select their images
+independently.
+
+Review the release's database and protocol requirements before replacing any
+component. For example, the [schema 72 rollout](#account-sessions-and-browser-assistance-schema-72)
+upgrades the auth-session broker before Core and the eval agents after Core.
+Take a PostgreSQL backup before a Core upgrade that can apply migrations. Drain
+the jobs and broker requests that use the components being replaced.
+
+`vox_agent` handles container replacement and waits for idle agents. Run it on
+each relevant host. Core and broker commands require a free container name.
+Stop and rename each existing container, then run the manager command for its
+replacement. Use free backup names and retain the stopped containers until you
+verify the new deployment. Run each block separately in the release's rollout
+order.
+
+```bash
+./vox-manager.sh vox check-env &&
+  docker stop vox-core &&
+  docker rename vox-core vox-core-previous &&
+  ./vox-manager.sh vox
+```
+
+```bash
+docker stop vox-auth-session-broker &&
+  docker rename vox-auth-session-broker vox-auth-session-broker-previous &&
+  ./vox-manager.sh broker auth-session
+```
+
+```bash
+docker stop vox-rest-broker &&
+  docker rename vox-rest-broker vox-rest-broker-previous &&
+  ./vox-manager.sh broker rest
+```
+
+Check Core's `/api/health` and `/api/plugins`. Verify that the agents and
+runners reconnect after their upgrade. For each broker, use **Console > Brokers**
+to confirm registration and **From Core** reachability. If a broker
+exits with `register failed: 502` on a shared Core host, check that it uses
+`VOX_CORE_URL=http://vox-core:5000` on `vox-private`. For a `401`, verify its
+registration token against the active Core database.
+
+For a container rollback, stop and rename the replacement, then restore the
+previous container's service name and start it. Core applies database migrations
+on startup. Verify that the previous Core image supports the current schema
+before restarting it. If it needs the pre-upgrade database, restore that backup
+into an empty database and recreate Core with the corresponding `DATABASE_URL`.
+Account for writes accepted since the backup before reverting the database.
+
 ### Railway
 
 1. Connect your GitHub repo
@@ -1040,78 +1107,162 @@ volumes:
 
 Put a reverse proxy (nginx, Caddy, Traefik) in front for SSL termination.
 
+## Migrate a Vox deployment
+
+These steps move Core, PostgreSQL, and the brokers to another Docker host.
+Keep the public hostname during the move so agents, OAuth callbacks, and
+webhook senders can continue using their configured URL. Keep the original
+database and tunnel configuration available for rollback.
+
+### Prepare the destination
+
+Use [`vox-manager.sh`](../scripts/vox-manager.sh) and
+[`vox-postgres.sh`](../scripts/vox-postgres.sh) on the Docker hosts. The examples
+use standalone scripts in the current directory. From a checkout, use
+`./scripts/vox-manager.sh` and `./scripts/vox-postgres.sh`.
+
+Prepare the destination env files with the source Core's exact
+`CREDENTIAL_ENCRYPTION_KEY` and `SESSION_SECRET`. The encryption key allows the
+new Core to read stored secrets and browser sessions. Carry over `INIT_CODE`,
+`VOX_PLUGINS`, provider credentials, OAuth callbacks, webhook settings, and
+artifact storage configuration. Keep the existing object buckets reachable or
+transfer their contents separately. Use `APP_URL` for the public HTTPS origin.
+For sign-in on a preview hostname, register callbacks for that hostname with the
+providers and use the corresponding settings on the preview Core.
+
+Prepare the destination proxy or Cloudflare connector and pull the images for
+the release you plan to run before starting the cutover window. Use an approved
+jump host to reach a restricted destination.
+
 ### Move Vox PostgreSQL between Docker hosts
 
-Use [`scripts/vox-postgres.sh`](../scripts/vox-postgres.sh) on Linux Docker hosts.
-The source should be a PostgreSQL container, such as the database resource
-managed by Coolify. The helper runs PostgreSQL tools inside the containers and
-initializes PostgreSQL 15 or newer.
+On the source, identify the PostgreSQL container and major version. Use the
+database and role from Core's `DATABASE_URL`. The dump role must be able to read
+the entire database, including plugin schemas. On Coolify, `coolify-db`, `vox`,
+and `coolify` are example container, database, and role names.
 
-1. On the source host, find the PostgreSQL container and major version. Use the
-   database name and role from the old Core's `DATABASE_URL`. The role needs
-   read access to the whole database, including the plugin schemas.
+Before the maintenance window, initialize the destination if it needs a
+database. The helper supports PostgreSQL 15 or newer. Use the source major
+version or rehearse the restore with a compatible newer version. This example
+uses PostgreSQL 18 and Bash.
 
-   ```bash
-   docker ps --format 'table {{.Names}}\t{{.Image}}'
-   docker exec OLD_POSTGRES_CONTAINER postgres --version
-   ```
+```bash
+docker network create vox-private
+(
+  umask 077
+  set -o noclobber
+  printf 'POSTGRES_PASSWORD=%s\nVOX_DB_PASSWORD=%s\n' \
+    "$(openssl rand -hex 32)" "$(openssl rand -hex 32)" > "$HOME/vox-postgres.env"
+)
+./vox-postgres.sh init vox-db postgres:18-alpine vox-private "$HOME/vox-postgres.env"
+```
 
-2. For the final backup, pause schedules and new submissions, let active jobs
-   and uploads finish, and stop the old Core. Keep the source PostgreSQL
-   container running for the dump. Replace the example container, database,
-   and role names with your own.
+Use the existing `vox-private` network and `vox-postgres.env` if already
+prepared. The default database and role are `vox`. Set `VOX_DB_NAME` and
+`VOX_DB_USER` to choose other names. `vox-db-data` is the persistent volume and
+PostgreSQL listens only on the Docker network. Restore with the destination
+database's owner. The helper restores all application schemas in one
+transaction and skips source owners and ACLs. Recreate any additional grants
+your deployment uses. Allow space for a temporary archive inside the container.
 
-   ```bash
-   ./scripts/vox-postgres.sh dump OLD_POSTGRES_CONTAINER vox vox vox-final.dump
-   sha256sum vox-final.dump
-   ```
+Use an online dump to rehearse the restore. For the final snapshot, pause new
+submissions and schedules, let active jobs, broker operations, and uploads
+finish, and stop the source Core and the brokers being moved. If Coolify manages
+the old Core, disable its autodeploy during the move. Stop any destination
+rehearsal Core and brokers too. Keep source PostgreSQL running for the dump.
 
-   Transfer the archive over the approved SSH jump path, and verify the
-   checksum on the destination. The archive contains application data from all
-   schemas. It has mode 0600. Cluster roles and S3/R2 objects are managed
-   separately.
+On the source, replace the example container, database, and role names with the
+actual values and write the final archive and checksum.
 
-3. On the destination, create a private Docker network and an environment
-   file with separate admin and Vox database passwords. Run these commands in
-   Bash. This example uses PostgreSQL 18 as the destination. To keep the
-   database version, use the source major version if it is 15 or newer.
-   Rehearse the restore before cutting over when changing major versions.
+```bash
+umask 077
+./vox-postgres.sh dump OLD_POSTGRES_CONTAINER vox vox vox-final.dump &&
+  sha256sum vox-final.dump > vox-final.dump.sha256
+```
 
-   ```bash
-   docker network create vox-private
-   (
-     umask 077
-     set -o noclobber
-     printf 'POSTGRES_PASSWORD=%s\nVOX_DB_PASSWORD=%s\n' \
-       "$(openssl rand -hex 32)" "$(openssl rand -hex 32)" > "$HOME/vox-postgres.env"
-   )
-   ./scripts/vox-postgres.sh init vox-db postgres:18-alpine vox-private "$HOME/vox-postgres.env"
-   ./scripts/vox-postgres.sh restore vox-db vox vox vox-final.dump
-   ```
+The archive contains application data, including credential records and plugin
+schemas. Transfer it and the checksum over the approved SSH route. Verify the
+checksum on the destination and restore into an empty database.
 
-   The new database and login role both default to `vox`. Set `VOX_DB_NAME`
-   and `VOX_DB_USER` in `$HOME/vox-postgres.env` to choose other names. Restore using
-   that database's owner. The helper gives that role ownership of restored
-   objects and skips source owners and ACLs. Recreate any additional grants
-   required by your deployment. The database volume is `vox-db-data`, and
-   PostgreSQL listens on the Docker network with no published host port.
-   Restore needs temporary space for the archive inside the container. Keep
-   Core and other writers off the destination database until restore finishes.
-   The password file and Docker container environment contain credentials.
+```bash
+sha256sum -c vox-final.dump.sha256 &&
+  ./vox-postgres.sh restore vox-db vox vox ./vox-final.dump
+```
 
-4. Compare the migrated data before starting Core. For example, check the
-   schema version and job/result counts in both databases.
+If `vox` contains the rehearsal restore, keep it and create a fresh database
+owned by the Vox role for the final copy. Use this block for that case.
 
-   ```bash
-   docker exec vox-db psql -X -U vox -d vox -c \
-     'SELECT version FROM _schema_version; SELECT count(*) FROM eval_jobs; SELECT count(*) FROM eval_results;'
-   ```
+```bash
+sha256sum -c vox-final.dump.sha256 &&
+  docker exec vox-db createdb -U postgres --owner=vox vox_cutover &&
+  ./vox-postgres.sh restore vox-db vox_cutover vox ./vox-final.dump
+```
 
-   Join Core to `vox-private` and set its `DATABASE_URL` to
-   `postgresql://vox:<VOX_DB_PASSWORD>@vox-db:5432/vox`. Preserve the existing
-   `CREDENTIAL_ENCRYPTION_KEY`, `SESSION_SECRET`, plugin list, and artifact
-   storage settings. After Core starts, check its deployment logs, sign in,
-   and open an older result and recording before switching traffic.
+Run the same query on the frozen source and the restore before starting Core.
+Compare the schema version and job and result counts. Use `vox_cutover` in the
+destination command if you restored into it.
+
+```bash
+docker exec vox-db psql -X -U vox -d vox -v ON_ERROR_STOP=1 -c \
+  'SELECT version FROM _schema_version; SELECT count(*) FROM eval_jobs; SELECT count(*) FROM eval_results;'
+```
+
+### Start Core and the brokers
+
+In `vox-core.env`, set `DATABASE_URL` to
+`postgresql://vox:<VOX_DB_PASSWORD>@vox-db:5432/vox`, using the actual target
+password and database. If a stopped rehearsal container holds the `vox-core`
+name, rename it before installing Core against the final restore.
+
+```bash
+./vox-manager.sh self &&
+  ./vox-manager.sh vox check-env &&
+  ./vox-manager.sh vox
+```
+
+Check `http://127.0.0.1:5000/api/health` and `/api/plugins` on the destination.
+Core starts its scheduler on boot. Keep the source production writers stopped.
+A health response can be degraded until agents reconnect through the public URL.
+
+Use a registration token from the final database for each broker. If you created
+tokens only in the rehearsal copy, issue new ones on the final Core. For brokers
+on the same host, use `VOX_CORE_URL=http://vox-core:5000` and the `vox-private`
+network. Install them with `./vox-manager.sh broker auth-session` and
+`./vox-manager.sh broker rest`. Start or restart an existing broker to
+re-register using its current settings. If its env file changed, use the
+[container replacement steps](#upgrade-vox-with-vox-manager).
+
+### Switch public traffic and verify
+
+For a Cloudflare Tunnel, use an active connector that reaches the destination
+Core. On the destination host, use `http://127.0.0.1:5000` for a host connector.
+For a Docker bridge connector, attach it to Core's network and use
+`http://vox-core:5000`. If it needs another network attachment, run the following
+with its container name. For a shared connector, verify its other routes after
+adding the network.
+
+```bash
+docker network connect vox-private cloudflared
+```
+
+Move the production hostname's published application route to the destination
+tunnel in Cloudflare Zero Trust and confirm its proxied DNS record points to that
+tunnel. Configure and verify any secondary hostname separately. If the public
+route returns `502` while Core's local health endpoint responds, check the
+connector logs and the origin URL from the connector's network.
+
+```bash
+curl -fsS https://vox.agora.build/api/health
+curl -fsS https://vox.agora.build/api/plugins/oauth/providers
+```
+
+Use the deployment's public hostname in those checks. Sign in, play a restored
+recording, and run a test evaluation. Verify that the agents reconnect and both
+brokers show as online and reachable **From Core** in **Console > Brokers**.
+Resume schedules after verification. Before the destination accepts production
+writes, a rollback can stop its Core and brokers, restore the old route, and
+start the source services. Once the destination accepts production writes,
+reconcile those changes before reverting to the source database.
 
 ## Post-Deploy Checklist
 
@@ -1119,7 +1270,7 @@ initializes PostgreSQL 15 or newer.
 - [ ] Database is reachable (`DATABASE_URL` is correct)
 - [ ] `GET /api/plugins` lists every plugin in `VOX_PLUGINS`
 - [ ] Every enabled plugin's `/api/plugins/<id>/health` reports `ok`
-- [ ] System initialized via `/api/auth/init`
+- [ ] `/api/auth/status` reports `initialized: true`. Use `/api/auth/init` for a fresh database.
 - [ ] Admin can log in at `/login`
 - [ ] HTTPS is working (check the `Secure` cookie flag)
 - [ ] Sign-in providers (if enabled): `GET /api/plugins/oauth/providers` shows them on, and each registered callback URL matches your domain
