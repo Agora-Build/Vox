@@ -80,7 +80,7 @@ valid_image_version() {
 
 deploy_core() {
     local file="$1" port="$2" version="$3" network="$4"
-    local image container_id driver state deadline address="http://127.0.0.1:$port"
+    local image container_id publish_enabled state deadline address="http://127.0.0.1:$port"
     local startup_timeout=300
     if [[ "$version" = sha256:* ]]; then image="ghcr.io/agora-build/vox@$version"
     else image="ghcr.io/agora-build/vox:$version"; fi
@@ -90,11 +90,9 @@ deploy_core() {
     if docker container inspect vox-core >/dev/null 2>&1; then
         core_error 'Container vox-core already exists. Inspect it with docker ps -a --filter name=vox-core.'
     fi
-    driver=$(docker network inspect --format '{{.Driver}}' -- "$network") \
+    publish_enabled=$(docker network inspect --format '{{and (not .Internal) (ne .Driver "host") (ne .Driver "null")}}' -- "$network") \
         || core_error "Check the Docker network $network and attach your PostgreSQL container before deploying."
-    case "$driver" in
-        host|null) core_error 'Core requires a Docker network with loopback port publishing.' ;;
-    esac
+    [[ "$publish_enabled" = true ]] || core_error 'Core requires a Docker network with loopback port publishing.'
 
     printf 'Deploying %s on %s\n' "$image" "$network"
     container_id=$(docker create --quiet --pull=always --name vox-core \
@@ -116,6 +114,9 @@ deploy_core() {
                 if curl --fail --silent --noproxy '*' --max-time 2 --output /dev/null "$address/api/health"; then
                     docker container update --restart unless-stopped "$container_id" >/dev/null \
                         || core_error 'Core is responding. Set its restart policy with docker update --restart unless-stopped vox-core.'
+                    state=$(docker container inspect --format '{{.State.Status}}' "$container_id") \
+                        || core_error 'Could not confirm the Vox Core container state.'
+                    [[ "$state" = running ]] || core_error "Vox Core is $state. Check docker logs --tail 100 vox-core."
                     printf 'Vox Core is ready at %s\n' "$address"
                     return 0
                 fi

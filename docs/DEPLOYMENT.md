@@ -928,8 +928,9 @@ storage, include `S3_ENDPOINT`, `S3_BUCKET`, `S3_ACCESS_KEY_ID`, and
 The deploy command creates `vox-core` from `ghcr.io/agora-build/vox:latest`.
 Set `VOX_CORE_VERSION` to a tag or manifest digest to use a specific image.
 The container joins the existing `vox-private` network by default. Set
-`VOX_CORE_NETWORK` if your PostgreSQL container uses another network. For a
-database container named `vox-db`, use `vox-db:5432` in `DATABASE_URL`.
+`VOX_CORE_NETWORK` if your PostgreSQL container uses another network with host
+port publishing. For a database container named `vox-db`, use `vox-db:5432`
+in `DATABASE_URL`.
 
 Core listens on `127.0.0.1:5000` on the host. An explicit `PORT` sets both sides
 of the port mapping. The command waits up to five minutes for `/api/health`,

@@ -115,10 +115,11 @@ echo "docker $*" >> "$VM_LOG"
 case "$1 \${2:-}" in
   'container inspect')
     if [ "$3" = vox-core ]; then test -n "\${VM_CORE_EXISTS:-}"; exit $?; fi
-    printf '%s\\n' "\${VM_CORE_STATE:-running}" ;;
+    if [ -f "$VM_LOG.updated-state" ]; then cat "$VM_LOG.updated-state"
+    else printf '%s\\n' "\${VM_CORE_STATE:-running}"; fi ;;
   'network inspect')
     test -z "\${VM_CORE_NETWORK_FAIL:-}" || exit 1
-    echo bridge ;;
+    echo "\${VM_CORE_PUBLISH_ENABLED:-true}" ;;
   'create --quiet')
     while [ "$#" -gt 0 ]; do
       if [ "$1" = --env-file ]; then test -r "$2" || exit 97; break; fi
@@ -126,7 +127,9 @@ case "$1 \${2:-}" in
     done
     echo core-container-id ;;
   'container start') test -z "\${VM_CORE_START_FAIL:-}" ;;
-  'container update') test "$5" = core-container-id ;;
+  'container update')
+    test "$5" = core-container-id || exit 98
+    if [ -n "\${VM_CORE_UPDATED_STATE:-}" ]; then printf '%s\\n' "$VM_CORE_UPDATED_STATE" > "$VM_LOG.updated-state"; fi ;;
   'container rm') test "$3" = core-container-id ;;
   *) exit 99 ;;
 esac
@@ -136,7 +139,7 @@ esac
 
   it("creates, starts and checks Core with the default env file", () => {
     mockCoreDeployment();
-    writeCoreEnv(coreEnv + '\nLITERAL=$(touch "$VM_EXECUTED")');
+    writeCoreEnv((coreEnv + '\nLITERAL=$(touch "$VM_EXECUTED")').replaceAll("\n", "\r\n"));
     const result = run(["vox"]);
     expect(result.status).toBe(0);
     expect(result.calls).toContain("--name vox-core --network vox-private --env-file vox-core.env --publish 127.0.0.1:5000:5000 ghcr.io/agora-build/vox:latest");
@@ -177,6 +180,24 @@ esac
     expect(result.status).toBe(1);
     expect(result.out).toContain("Could not start vox-core");
     expect(result.calls).toContain("docker container rm core-container-id");
+  });
+
+  it("rejects a network where Docker disables port publishing", () => {
+    mockCoreDeployment();
+    writeCoreEnv();
+    const result = run(["vox"], { env: { VM_CORE_PUBLISH_ENABLED: "false" } });
+    expect(result.status).toBe(1);
+    expect(result.out).toContain("requires a Docker network with loopback port publishing");
+    expect(result.calls).not.toContain("docker create");
+  });
+
+  it("reports failure if Core stops while the restart policy is set", () => {
+    mockCoreDeployment();
+    writeCoreEnv();
+    const result = run(["vox"], { env: { VM_CORE_UPDATED_STATE: "exited" } });
+    expect(result.status).toBe(1);
+    expect(result.out).toContain("Vox Core is exited");
+    expect(result.out).not.toContain("is ready");
   });
 
   it.each(["exited", "restarting"])("reports an early startup failure when Core is %s", (state) => {
