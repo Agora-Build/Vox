@@ -900,6 +900,30 @@ and Docker mapping, so changing the new configuration does not break idle checks
 
 The Dockerfile works with any Docker-based platform. The key differences are how you configure environment variables and networking.
 
+### Check a Core env file before launch
+
+For a Linux Docker deployment using the existing Vox database, validate the env file
+before passing it to `docker run --env-file`.
+
+```bash
+chmod 600 "$HOME/vox-core.env"
+./scripts/vox-manager.sh vox check-env --env "$HOME/vox-core.env"
+```
+
+Without `--env`, the command checks `vox-core.env` in the current directory.
+It accepts `0600` and read-only `0400` files with literal `KEY=value` entries.
+Docker preserves quotes in values. The checker requires `DATABASE_URL`,
+`SESSION_SECRET` (32 characters or more), `INIT_CODE` (16 characters or more),
+`NODE_ENV=production`, `APP_URL` (the public HTTPS origin), and the 64-digit hex
+`CREDENTIAL_ENCRYPTION_KEY`. Set `VOX_PLUGINS` explicitly, with
+`VOX_PLUGINS=` for an installation without plugins. If you configure artifact
+storage, include `S3_ENDPOINT`, `S3_BUCKET`, `S3_ACCESS_KEY_ID`, and
+`S3_SECRET_ACCESS_KEY`.
+
+For a migration, carry over the existing encryption key, session secret, and
+plugin list. The preflight checks local settings without contacting PostgreSQL
+or printing env values. After launch, check `/api/health` and `/api/plugins`.
+
 ### Railway
 
 1. Connect your GitHub repo
