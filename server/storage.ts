@@ -116,10 +116,12 @@ import type { AgentNetSignals } from "./access-class";
 import { netSignalsChanged, netSignalsPatch } from "./net-signals-update";
 import { publicLineLookup, type Tag, type JobTag } from "@shared/tags";
 import { groupValueSql, resultRegionSql, tagFilterCondition } from "./tag-sql";
+import { groupValue } from "./metrics-params";
+import { chartSegments, metricsSeriesKey, type ScheduledAttempt } from "./metrics-continuity";
 import { drizzle } from "drizzle-orm/node-postgres";
 import pkg from "pg";
 const { Pool } = pkg;
-import { asc, desc, eq, ne, and, or, not, sql, gte, lt, lte, inArray, isNotNull, isNull, getTableColumns } from "drizzle-orm";
+import { asc, desc, eq, ne, and, or, not, sql, gte, lt, lte, inArray, isNotNull, isNull, getTableColumns, type SQLWrapper } from "drizzle-orm";
 import crypto from "crypto";
 
 // Realtime-metrics windowing policy (server-owned; the client never sets these).
@@ -162,6 +164,7 @@ export type MetricSourceRow = Pick<EvalResult,
   // Transport partition the row came from (design 2026-09-21 §11) — a constant
   // per query since transports are never mixed in one view.
   & { transport?: "web" | "phone" }
+  & { segmentStart?: number }
   // Network tags (designs/2026-10-22-network-tags-design.md "Analysis"): raw
   // rows carry their job's frozen tags (`eval_jobs.tags`, null before the
   // release) for the route to reduce to effective tags; a bucket has none.
@@ -2426,86 +2429,82 @@ export class DatabaseStorage {
   // live evalFlows/eval_sets/users/agent-tokens. Consequences: a result keeps its
   // run-time tier even after its evalFlow/eval-set is edited or deleted, and the
   // join chain collapses to just eval_results → eval_jobs.
-  private regionScopeCondition(scope?: RegionQueryScope) {
+  private regionScopeCondition(scope?: RegionQueryScope, site: SQLWrapper = evalResults.siteId, region: SQLWrapper = evalResults.recordingRegion) {
     if (!scope) return undefined;
-    if (scope.siteId) return eq(evalResults.siteId, scope.siteId);
+    if (scope.siteId) return eq(site, scope.siteId);
     const parts: any[] = [];
     // A region matches a result measured at one of its sites, or an analyzed
     // recording its uploader said was made there (recording_region; Tools →
     // Analyze). Unverified = neither.
     if (scope.baseIds && scope.baseIds.length > 0) {
       parts.push(or(...scope.baseIds.map((baseId) => or(
-        sql<boolean>`${evalResults.siteId} LIKE ${baseId + "-%"}`,
-        eq(evalResults.recordingRegion, baseId),
+        sql<boolean>`${site} LIKE ${baseId + "-%"}`,
+        eq(region, baseId),
       ))));
     }
-    if (scope.unverified) parts.push(and(isNull(evalResults.siteId), isNull(evalResults.recordingRegion)));
+    if (scope.unverified) parts.push(and(isNull(site), isNull(region)));
     if (scope.baseIds && scope.baseIds.length === 0 && !scope.unverified) return sql<boolean>`false`;
     if (parts.length === 0) return undefined;
     return parts.length === 1 ? parts[0] : or(...parts);
   }
 
-  private mainlineConditions(hoursBack?: number, scope?: RegionQueryScope) {
-    const snap = evalJobs.snapshot;
-    const conditions = [
-      eq(evalJobs.status, "completed"),
-      eq(evalJobs.kind, "eval"), // an analysis is its uploader's alone (Tools → Analyze)
-      sql`${snap}->'evalFlow'->>'visibility' = 'public'`,
-      // Compare as text ('true'/'false') so the text expression index is usable.
-      sql`${snap}->'evalFlow'->>'isMainline' = 'true'`,
-      sql`${snap}->'evalSet'->>'visibility' = 'public'`,
-      sql`${snap}->'evalSet'->>'isMainline' = 'true'`,
-      eq(evalJobs.tokenDispatchTier, "public"),
-      // Only principal/fellow creators' jobs qualify as mainline
-      sql`${snap}->>'creatorPlan' IN ('principal', 'fellow')`,
-    ];
-    if (hoursBack) {
-      conditions.push(gte(evalResults.createdAt, new Date(Date.now() - hoursBack * 60 * 60 * 1000)));
-    }
+  private communityConditions(hoursBack?: number, scope?: RegionQueryScope) {
+    return this.completedResultConditions("community", hoursBack, undefined, scope);
+  }
+
+  private myEvalConditions(userId: number, hoursBack?: number, scope?: RegionQueryScope) {
+    return this.completedResultConditions("myEvals", hoursBack, userId, scope);
+  }
+
+  private completedResultConditions(tier: MetricTier, hoursBack?: number, userId?: number, scope?: RegionQueryScope) {
+    const conditions = [eq(evalJobs.status, "completed"), ...this.metricsJobConditions(tier, userId)];
+    if (hoursBack) conditions.push(gte(evalResults.createdAt, new Date(Date.now() - hoursBack * 60 * 60 * 1000)));
     const regionCondition = this.regionScopeCondition(scope);
     if (regionCondition) conditions.push(regionCondition);
     return conditions;
   }
 
-  private communityConditions(hoursBack?: number, scope?: RegionQueryScope) {
+  private metricsJobConditions(tier: MetricTier, userId?: number, dispatchTier: SQLWrapper = evalJobs.tokenDispatchTier) {
     const snap = evalJobs.snapshot;
-    const conditions = [
-      eq(evalJobs.status, "completed"),
+    const publicInputs = [
       eq(evalJobs.kind, "eval"), // an analysis is its uploader's alone (Tools → Analyze)
       sql`${snap}->'evalFlow'->>'visibility' = 'public'`,
       sql`${snap}->'evalSet'->>'visibility' = 'public'`,
+    ];
+    if (tier === "mainline") return [
+      ...publicInputs,
+      // Compare as text ('true'/'false') so the text expression index is usable.
+      sql`${snap}->'evalFlow'->>'isMainline' = 'true'`,
+      sql`${snap}->'evalSet'->>'isMainline' = 'true'`,
+      eq(dispatchTier, "public"),
+      sql`${snap}->>'creatorPlan' IN ('principal', 'fellow')`,
+    ];
+
+    if (tier === "community") return [
+      ...publicInputs,
       // Agent gate (tier as restriction): only public/shared agents feed a public
       // board. private/team agents appear on no public leaderboard.
-      inArray(evalJobs.tokenDispatchTier, ["public", "shared"]),
+      inArray(dispatchTier, ["public", "shared"]),
       // Exclude fully mainline results (all 4 inputs true → mainline).
       // Text comparison (matches the expression index; NULL/'false' → not mainline).
       or(
         sql`${snap}->'evalFlow'->>'isMainline' IS DISTINCT FROM 'true'`,
         sql`${snap}->'evalSet'->>'isMainline' IS DISTINCT FROM 'true'`,
-        sql`${evalJobs.tokenDispatchTier} IS DISTINCT FROM 'public'`,
+        sql`${dispatchTier} IS DISTINCT FROM 'public'`,
         sql`${snap}->>'creatorPlan' IS NULL OR ${snap}->>'creatorPlan' NOT IN ('principal', 'fellow')`,
       ),
       // Zero-trust gate: only region-trusted agents feed the public community
       // board; public agents are configured (admin-trusted); NULL grandfathers
       // pre-feature rows (history never reclassifies).
       or(
-        eq(evalJobs.tokenDispatchTier, "public"),
+        eq(dispatchTier, "public"),
         sql`${evalJobs.locationTrust} IS NULL`,
         inArray(evalJobs.locationTrust, ["trusted", "datacenter"]),
       ),
     ];
-    if (hoursBack) {
-      conditions.push(gte(evalResults.createdAt, new Date(Date.now() - hoursBack * 60 * 60 * 1000)));
-    }
-    const regionCondition = this.regionScopeCondition(scope);
-    if (regionCondition) conditions.push(regionCondition);
-    return conditions;
-  }
 
-  private myEvalConditions(userId: number, hoursBack?: number, scope?: RegionQueryScope) {
-    const snap = evalJobs.snapshot;
-    const conditions = [
-      eq(evalJobs.status, "completed"),
+    if (userId == null) throw new Error("My Evals metrics require a user");
+    return [
       or(
         sql`${snap}->'evalFlow'->>'visibility' = 'private' AND (${snap}->'evalFlow'->>'ownerId')::int = ${userId}`,
         sql`${snap}->'evalSet'->>'visibility' = 'private' AND (${snap}->'evalSet'->>'ownerId')::int = ${userId}`,
@@ -2518,7 +2517,7 @@ export class DatabaseStorage {
         // agent serving an org-mate's job stays in that dispatcher's My Evals,
         // not the agent owner's).
         and(
-          inArray(evalJobs.tokenDispatchTier, ["private", "team"]),
+          inArray(dispatchTier, ["private", "team"]),
           eq(evalJobs.createdBy, userId),
         ),
         // An uploaded recording analyzed by Tools → Analyze: its uploader's.
@@ -2526,12 +2525,6 @@ export class DatabaseStorage {
         and(eq(evalJobs.kind, "analyze"), eq(evalJobs.createdBy, userId), isNull(evalJobs.deletedAt)),
       ),
     ];
-    if (hoursBack) {
-      conditions.push(gte(evalResults.createdAt, new Date(Date.now() - hoursBack * 60 * 60 * 1000)));
-    }
-    const regionCondition = this.regionScopeCondition(scope);
-    if (regionCondition) conditions.push(regionCondition);
-    return conditions;
   }
 
   // All three tiers now share one join (eval_results → eval_jobs); the tier is
@@ -2544,9 +2537,7 @@ export class DatabaseStorage {
   private joinMyEvals(q: any): any { return this.joinTier(q); }
 
   private tierConditions(tier: MetricTier, hoursBack?: number, userId?: number, scope?: RegionQueryScope, transport: "web" | "phone" = "web", tagFilters: Tag[] = [], health: HealthMode = "all") {
-    const conditions = tier === "mainline" ? this.mainlineConditions(hoursBack, scope)
-      : tier === "community" ? this.communityConditions(hoursBack, scope)
-      : this.myEvalConditions(userId!, hoursBack, scope);
+    const conditions = this.completedResultConditions(tier, hoursBack, userId, scope);
     // Transport is a hard partition, never mixed (design 2026-09-21 §11): every
     // tier view is scoped to exactly one transport; default web.
     conditions.push(eq(evalJobs.transport, transport));
@@ -2562,6 +2553,114 @@ export class DatabaseStorage {
     return tier === "mainline" ? this.joinMainline(q)
       : tier === "community" ? this.joinCommunity(q)
       : this.joinMyEvals(q);
+  }
+
+  private async overdueChartAttempts(
+    tier: MetricTier, userId: number | undefined, scope: RegionQueryScope | undefined, transport: "web" | "phone",
+    providers: string[], groupedByRegion: boolean, before: Date,
+  ): Promise<ScheduledAttempt[]> {
+    // Give the minute-based scheduler a tick to dispatch the slot.
+    const through = new Date(Math.min(before.getTime(), Date.now() - 60000));
+    const publicInputs = and(eq(evalFlows.visibility, "public"), eq(evalSets.visibility, "public"), eq(evalSchedules.targetTier, "public"));
+    const mainline = and(eq(evalFlows.isMainline, true), eq(evalSets.isMainline, true), inArray(users.plan, ["principal", "fellow"]))!;
+    const visible = tier === "mainline" ? and(publicInputs, mainline)
+      : tier === "community" ? and(publicInputs, not(mainline))
+      : or(
+        and(eq(evalFlows.visibility, "private"), eq(evalFlows.ownerId, userId!)),
+        and(eq(evalSets.visibility, "private"), eq(evalSets.ownerId, userId!)),
+        and(eq(evalSchedules.createdBy, userId!), inArray(evalSchedules.targetTier, ["private", "team"])),
+      );
+    const schedules = await db.select({
+      providerId: evalFlows.providerId, region: evalSchedules.region,
+      dueAt: evalSchedules.nextRunAt, cron: evalSchedules.cronExpression,
+    }).from(evalSchedules)
+      .innerJoin(evalFlows, eq(evalFlows.id, evalSchedules.evalFlowId))
+      .innerJoin(evalSets, eq(evalSets.id, evalSchedules.evalSetId))
+      .innerJoin(users, eq(users.id, evalSchedules.createdBy))
+      .where(and(
+        visible, this.regionScopeCondition(scope, sql`null`, evalSchedules.region),
+        inArray(evalFlows.providerId, providers), eq(evalFlows.transport, transport),
+        eq(evalSchedules.createdBy, evalFlows.ownerId),
+        eq(evalSchedules.isEnabled, true), eq(evalSchedules.scheduleType, "recurring"),
+        or(isNull(evalSchedules.expiresAt), gte(evalSchedules.expiresAt, new Date())),
+        lte(evalSchedules.nextRunAt, through),
+      ));
+    return schedules.flatMap(({ dueAt, cron, region, providerId }) => dueAt && cron ? [{
+      providerId, region, group: groupedByRegion ? region : null, time: dueAt.getTime(), missed: true,
+      run: { dueAt: dueAt.toISOString(), skipped: { cron, through: through.toISOString() } },
+    }] : []);
+  }
+
+  private async withChartSegments(
+    rows: MetricSourceRow[], resolution: MetricsResolution, tier: MetricTier, hoursBack: number,
+    userId: number | undefined, scope: RegionQueryScope | undefined, transport: "web" | "phone",
+    tags: MetricsTagQuery,
+  ): Promise<MetricSourceRow[]> {
+    if (!rows.length) return rows;
+    const bucketMs = resolution === "day" ? METRICS_DAY_MS : resolution === "hour" ? 3600000 : 1;
+    const from = new Date(rows[rows.length - 1].createdAt);
+    const to = new Date(new Date(rows[0].createdAt).getTime() + bucketMs);
+    const providers = Array.from(new Set(rows.map(row => row.providerId)));
+    const rowGroup = (row: MetricSourceRow) => tags.groupBy
+      ? row.tagValue ?? groupValue(row, tier, tags.groupBy)
+      : null;
+    const hasResult = or(
+      isNotNull(evalResults.responseLatencyMedian),
+      isNotNull(evalResults.interruptLatencyMedian),
+      isNotNull(evalResults.turnSuccessRate),
+    );
+    const resultGroup = tags.groupBy
+      ? groupValueSql({ tags: evalJobs.tags, siteId: evalResults.siteId, recordingRegion: evalResults.recordingRegion }, tier, tags.groupBy)
+      : sql`null`;
+    const region = resultRegionSql(evalJobs.siteId, evalJobs.targetRegion);
+    const attemptGroup = tags.groupBy
+      ? groupValueSql({ tags: evalJobs.tags, siteId: evalJobs.siteId, recordingRegion: region }, tier, tags.groupBy)
+      : sql`null`;
+    const providerId = sql<string>`${evalJobs.snapshot}->'provider'->>'id'`;
+    const run = sql<JobSnapshot["scheduledRun"]>`${evalJobs.snapshot}->'scheduledRun'`;
+    const dispatchTier = sql`coalesce(${evalJobs.tokenDispatchTier}, ${evalJobs.targetTier}::text)`;
+    // A slot without a job has region and tier, but no site, measured health or tags.
+    const includeSkipped = !scope?.siteId && !tags.tagFilters?.length && tags.health !== "strict"
+      && (!tags.groupBy || tags.groupBy === "region");
+    const [samples, attempts, overdue] = await Promise.all([
+      resolution === "raw"
+        ? rows.filter(row => row.responseLatencyMedian != null || row.interruptLatencyMedian != null || row.turnSuccessRate != null)
+          .map(row => ({ providerId: row.providerId, group: rowGroup(row), createdAt: row.createdAt }))
+        : db.select({ providerId: evalResults.providerId, group: sql<string | null>`${resultGroup}`, createdAt: evalResults.createdAt })
+          .from(evalResults)
+          .innerJoin(evalJobs, eq(evalResults.evalJobId, evalJobs.id))
+          .where(and(...this.tierConditions(tier, hoursBack, userId, scope, transport, tags.tagFilters, tags.health),
+            inArray(evalResults.providerId, providers), gte(evalResults.createdAt, from), lt(evalResults.createdAt, to), hasResult)),
+      db.select({
+        providerId, group: sql<string | null>`${attemptGroup}`, region: sql<string | null>`${region}`,
+        createdAt: evalJobs.createdAt, run,
+        missed: sql<boolean>`${evalJobs.status} = 'failed'
+          OR (${evalJobs.status} = 'completed' AND ${evalResults.id} IS NULL)`,
+      }).from(evalJobs)
+        .leftJoin(evalResults, and(eq(evalResults.evalJobId, evalJobs.id), hasResult))
+        .where(and(
+          ...this.metricsJobConditions(tier, userId, dispatchTier),
+          eq(evalJobs.kind, "eval"), eq(evalJobs.transport, transport),
+          or(eq(evalJobs.triggerType, 1), isNotNull(evalJobs.scheduleId)),
+          sql`${run} IS DISTINCT FROM 'null'::jsonb`,
+          this.regionScopeCondition(scope, evalJobs.siteId, region),
+          ...(tags.tagFilters ?? []).map(filter => tagFilterCondition(evalJobs.tags, tier, filter)),
+          inArray(providerId, providers), gte(evalJobs.createdAt, from),
+          or(lt(evalJobs.createdAt, to), sql`${run}->>'dueAt' < ${to.toISOString()}`),
+        )),
+      includeSkipped ? this.overdueChartAttempts(tier, userId, scope, transport, providers, tags.groupBy === "region", to) : [],
+    ]);
+    const segments = chartSegments(
+      samples.map(sample => ({ ...sample, time: new Date(sample.createdAt).getTime() })),
+      [...overdue, ...attempts.map(attempt => ({
+        ...attempt, time: new Date(attempt.createdAt).getTime(),
+        run: includeSkipped || !attempt.run ? attempt.run : { dueAt: attempt.run.dueAt },
+      }))],
+      bucketMs,
+    );
+    return rows.map(row => ({
+      ...row, segmentStart: segments.get(metricsSeriesKey(row.providerId, rowGroup(row)))?.get(new Date(row.createdAt).getTime()),
+    }));
   }
 
   // One averaged point per (period, provider) across the selected region scope.
@@ -2620,7 +2719,8 @@ export class DatabaseStorage {
 
     if (mode !== "raw") {
       const bucket = mode === "bucketHour" ? "hour" : "day";
-      return this.tierBucketed(tier, bucket, effectiveHoursBack, userId, scope, transport, undefined, tags);
+      const rows = await this.tierBucketed(tier, bucket, effectiveHoursBack, userId, scope, transport, undefined, tags);
+      return this.withChartSegments(rows, bucket, tier, effectiveHoursBack, userId, scope, transport, tags);
     }
 
     const rows = await this.applyTierJoins(tier, db.select().from(evalResults))
@@ -2629,13 +2729,14 @@ export class DatabaseStorage {
       .limit(METRICS_ROW_CEILING);
     // evalJobs is already inner-joined (joinTier) for tiering, so its snapshot +
     // evalFlowId ride along — attach the evalFlow identity for the hover tooltip.
-    return rows.map((r: any) => ({
+    const metrics = rows.map((r: any) => ({
       ...r.eval_results,
       evalFlowId: r.eval_jobs?.evalFlowId ?? null,
       evalFlowName: (r.eval_jobs?.snapshot as JobSnapshot | null)?.evalFlow?.name ?? null,
       jobTags: r.eval_jobs?.tags ?? null,
       transport,
     })) as MetricSourceRow[];
+    return this.withChartSegments(metrics, "raw", tier, effectiveHoursBack, userId, scope, transport, tags);
   }
 
   // Public metrics entry points used by the realtime dashboard. They own the
@@ -2688,10 +2789,11 @@ export class DatabaseStorage {
           .orderBy(desc(evalResults.createdAt))
           .limit(METRICS_ROW_CEILING + 1);
         if (rows.length <= METRICS_ROW_CEILING) {
-          return { ...window, metrics: rows.map((r: MetricSourceRow) => ({
+          const metrics = await this.withChartSegments(rows.map((r: MetricSourceRow) => ({
             ...r,
             transport,
-          })), resolution, truncated: false };
+          })), resolution, tier, retentionHours, userId, scope, transport, { tagFilters, health });
+          return { ...window, metrics, resolution, truncated: false };
         }
       }
       // Never replace a complete overview with silently truncated raw history.
@@ -2708,7 +2810,9 @@ export class DatabaseStorage {
       actualWindow = align(resolution);
       rows = await this.tierBucketed(tier, resolution, retentionHours, userId, scope, transport, actualWindow, { tagFilters, health });
     }
-    return { ...actualWindow, metrics: rows.slice(0, METRICS_ROW_CEILING), resolution, truncated: rows.length > METRICS_ROW_CEILING };
+    const truncated = rows.length > METRICS_ROW_CEILING;
+    const metrics = await this.withChartSegments(rows.slice(0, METRICS_ROW_CEILING), resolution, tier, retentionHours, userId, scope, transport, { tagFilters, health });
+    return { ...actualWindow, metrics, resolution, truncated };
   }
 
   // Available regions for a tier's picker: same tier conditions as the metrics

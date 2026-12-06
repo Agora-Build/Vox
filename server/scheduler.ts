@@ -312,7 +312,16 @@ export async function processScheduledJobs() {
           await storage.updateEvalSchedule(schedule.id, { isEnabled: false });
           continue;
         }
+        const dispatchTime = new Date();
+        const cron = schedule.scheduleType === "recurring" ? schedule.cronExpression : null;
+        const dueAt = schedule.nextRunAt;
         const baseSnapshot = buildJobSnapshot(evalFlow, evalSet, provider, creator?.plan ?? null);
+        if (dueAt) {
+          baseSnapshot.scheduledRun = { dueAt: dueAt.toISOString() };
+          if (cron && parseNextCronRun(cron, dueAt) <= dispatchTime) {
+            baseSnapshot.scheduledRun.skipped = { cron, through: dispatchTime.toISOString() };
+          }
+        }
         const snapshot = stamp.snapshotInjection
           ? { ...baseSnapshot, sessionInjection: stamp.snapshotInjection }
           : baseSnapshot;
@@ -352,7 +361,7 @@ export async function processScheduledJobs() {
             log(`Schedule "${schedule.name}" disabled (max runs reached: ${schedule.maxRuns})`, "scheduler");
           } else {
             // Calculate next run time from cron expression
-            nextRunAt = parseNextCronRun(schedule.cronExpression);
+            nextRunAt = parseNextCronRun(schedule.cronExpression, dispatchTime);
           }
         } else {
           // One-time schedule, disable after running

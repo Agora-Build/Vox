@@ -1,4 +1,5 @@
 import { format } from "date-fns";
+import { METRICS_DAY_MS } from "@shared/metrics-window";
 
 export interface ChartRange {
   start: number;
@@ -18,6 +19,7 @@ export interface ChartMetric {
   evalFlowId?: number | null;
   evalFlowName?: string | null;
   resolution?: string;
+  segmentStart?: number;
 }
 
 export interface CombinedChartRow {
@@ -126,11 +128,55 @@ export function buildCombinedChartData(
           : undefined;
         row[`${provider.key}_wfname`] = metric?.evalFlowName ?? undefined;
         row[`${provider.key}_wfid`] = metric?.evalFlowId ?? undefined;
+        row[`${provider.key}_segmentStart`] = metric?.segmentStart;
       }
       return row;
     });
 
   return { data, providers };
+}
+
+export interface SegmentLineInfo {
+  segKey: string;
+  name: string;
+  stroke: string;
+  showLegend: boolean;
+  dataIndices: number[];
+}
+
+export function buildSegmentedData(
+  data: CombinedChartRow[],
+  providers: ChartProviders["providers"],
+  metric: "response" | "interrupt" | "tsr",
+): { rows: CombinedChartRow[]; lines: SegmentLineInfo[] } {
+  const rows = data.map(row => ({ ...row }));
+  const lines: SegmentLineInfo[] = [];
+  for (const { key, name, stroke } of providers) {
+    const dataKey = `${key}_${metric}`;
+    let segment: SegmentLineInfo | undefined;
+    let segmentIndex = 0;
+    let previous: CombinedChartRow | undefined;
+    for (const row of rows) {
+      const value = row[dataKey];
+      if (value == null) continue;
+      const segmentKey = `${key}_segmentStart`;
+      const start = row[segmentKey];
+      const previousStart = previous?.[segmentKey];
+      const timeGap = row.rawTime - (previous?.rawTime ?? row.rawTime);
+      const hasBreak = start != null && previousStart != null
+        ? start !== previousStart
+        : row.resolution === "day" ? timeGap > METRICS_DAY_MS : timeGap >= METRICS_DAY_MS;
+      if (!segment || hasBreak || row.resolution !== previous?.resolution) {
+        segment = { segKey: `${dataKey}_s${segmentIndex}`, name, stroke, showLegend: segmentIndex === 0, dataIndices: [] };
+        lines.push(segment);
+        segmentIndex += 1;
+      }
+      row[segment.segKey] = value;
+      segment.dataIndices.push(row.chartIndex);
+      previous = row;
+    }
+  }
+  return { rows, lines };
 }
 
 export const DEFAULT_CHART_WINDOW = 100;

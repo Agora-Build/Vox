@@ -3305,6 +3305,7 @@ export async function registerRoutes(
 
       const provider = await storage.getProvider(evalFlow.providerId);
       const baseSnapshot = buildJobSnapshot(evalFlow, evalSet, provider, user.plan);
+      baseSnapshot.scheduledRun = null;
       const snapshot = stamp.snapshotInjection
         ? { ...baseSnapshot, sessionInjection: stamp.snapshotInjection }
         : baseSnapshot;
@@ -6432,6 +6433,7 @@ export async function registerRoutes(
       naturalness: r.naturalness ?? null,
       noiseReduction: r.noiseReduction ?? null,
       timestamp: r.createdAt,
+      segmentStart: r.segmentStart,
       // EvalFlow identity for the hover tooltip (raw rows only; null on buckets).
       evalFlowId: r.evalFlowId ?? null,
       evalFlowName: r.evalFlowName ?? null,
