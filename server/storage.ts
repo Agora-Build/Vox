@@ -2634,8 +2634,10 @@ export class DatabaseStorage {
       db.select({
         providerId, group: sql<string | null>`${attemptGroup}`, region: sql<string | null>`${region}`,
         createdAt: evalJobs.createdAt, run,
-        missed: sql<boolean>`${evalJobs.status} = 'failed'
-          OR (${evalJobs.status} = 'completed' AND ${evalResults.id} IS NULL)`,
+        missed: sql<boolean | null>`case
+          when ${evalJobs.status} = 'failed' then true
+          when ${evalJobs.status} = 'completed' then ${evalResults.id} is null
+          else null end`,
       }).from(evalJobs)
         .leftJoin(evalResults, and(eq(evalResults.evalJobId, evalJobs.id), hasResult))
         .where(and(

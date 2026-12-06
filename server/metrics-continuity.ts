@@ -10,7 +10,7 @@ export interface ContinuityResult {
 
 export interface ScheduledAttempt extends ContinuityResult {
   region: string | null;
-  missed: boolean;
+  missed: boolean | null;
   run: JobSnapshot["scheduledRun"];
 }
 
@@ -46,14 +46,17 @@ export function chartSegments(
 }
 
 function seriesSegments(times: number[], attempts: readonly ScheduledAttempt[], bucketMs: number) {
-  const slots = new Map<string | null, Map<number, boolean>>();
+  const slots = new Map<string | null, Map<number, ScheduledAttempt["missed"]>>();
   const skipped: Array<{ region: string | null; from: number; through: number; cron: string }> = [];
   for (const attempt of attempts) {
     const dueAt = attempt.run ? Date.parse(attempt.run.dueAt) : Math.floor(attempt.time / 60000) * 60000;
     if (!slots.has(attempt.region)) slots.set(attempt.region, new Map());
     const regionSlots = slots.get(attempt.region)!;
-    // A duplicate dispatch cannot turn a filled slot into an extra miss.
-    regionSlots.set(dueAt, attempt.missed && regionSlots.get(dueAt) !== false);
+    // A duplicate that succeeded or is still running can cover a failed slot.
+    const recorded = regionSlots.get(dueAt);
+    if (recorded === undefined || recorded === true || attempt.missed === false) {
+      regionSlots.set(dueAt, attempt.missed);
+    }
     if (attempt.run?.skipped) {
       const { cron, through } = attempt.run.skipped;
       skipped.push({ region: attempt.region, from: dueAt, through: Date.parse(through), cron });
@@ -81,17 +84,21 @@ function seriesSegments(times: number[], attempts: readonly ScheduledAttempt[], 
     const dayGap = time - previous >= METRICS_DAY_MS;
     while (outcomeIndex < outcomes.length && outcomes[outcomeIndex].time < time) {
       const outcome = outcomes[outcomeIndex++];
-      if (!dayGap && outcome.time > previous) addSlot(outcome.region, outcome.time, outcome.missed);
+      if (!dayGap && outcome.time > previous && outcome.missed != null) {
+        addSlot(outcome.region, outcome.time, outcome.missed);
+      }
     }
     while (skipIndex < skipped.length && skipped[skipIndex].from < time) activeSkips.push(skipped[skipIndex++]);
     activeSkips = activeSkips.filter(range => range.through > previous);
     for (const range of activeSkips) {
       if (dayGap) break;
       const through = new Date(Math.min(time - 1, range.through));
+      const hasSuccess = Array.from(gapSlots.get(range.region)?.values() ?? []).includes(false);
       let next = parseNextCronRun(range.cron, new Date(Math.max(previous, range.from)), through);
       while (next) {
         const at = next.getTime();
         if (!slots.get(range.region)?.has(at)) addSlot(range.region, at, true);
+        if (!hasSuccess && (gapSlots.get(range.region)?.size ?? 0) >= 2) break;
         next = parseNextCronRun(range.cron, next, through);
       }
     }

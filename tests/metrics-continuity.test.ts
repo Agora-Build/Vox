@@ -49,13 +49,19 @@ describe("realtime metrics continuity", () => {
   });
 
   it("counts a terminal attempt once and lets a pending or successful duplicate cover the slot", () => {
-    expect(segmentStarts([result(0), result(4)], [attempt(1), attempt(1), attempt(3), { ...attempt(3), missed: false }]))
+    expect(segmentStarts([result(0), result(4)], [attempt(1), attempt(1), attempt(3), { ...attempt(3), missed: null }]))
       .toEqual([at(0), at(0)]);
   });
 
-  it("separates two failed slots when an intervening attempt is still pending or has a filtered result", () => {
+  it("lets a completed result separate two failed slots even when it is filtered out", () => {
     expect(segmentStarts([result(0), result(4)], [attempt(1), { ...attempt(2), missed: false }, attempt(3)]))
       .toEqual([at(0), at(0)]);
+  });
+
+  it("does not count a pending job as a miss or allow it to bridge two failures", () => {
+    const pending = { ...attempt(2), missed: null };
+    expect(segmentStarts([result(0), result(4)], [attempt(1), pending])).toEqual([at(0), at(0)]);
+    expect(segmentStarts([result(0), result(4)], [attempt(1), pending, attempt(3)])).toEqual([at(0), at(4)]);
   });
 
   it("reads skipped slots from the cron recorded at dispatch", () => {
