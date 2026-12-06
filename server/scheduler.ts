@@ -318,7 +318,7 @@ export async function processScheduledJobs() {
         const baseSnapshot = buildJobSnapshot(evalFlow, evalSet, provider, creator?.plan ?? null);
         if (dueAt) {
           baseSnapshot.scheduledRun = { dueAt: dueAt.toISOString() };
-          if (cron && parseNextCronRun(cron, dueAt) <= dispatchTime) {
+          if (cron && parseNextCronRun(cron, dueAt, dispatchTime)) {
             baseSnapshot.scheduledRun.skipped = { cron, through: dispatchTime.toISOString() };
           }
         }

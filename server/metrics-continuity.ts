@@ -87,11 +87,12 @@ function seriesSegments(times: number[], attempts: readonly ScheduledAttempt[], 
     activeSkips = activeSkips.filter(range => range.through > previous);
     for (const range of activeSkips) {
       if (dayGap) break;
-      let at = Math.max(previous, range.from);
-      while (true) {
-        at = parseNextCronRun(range.cron, new Date(at)).getTime();
-        if (at >= time || at > range.through) break;
+      const through = new Date(Math.min(time - 1, range.through));
+      let next = parseNextCronRun(range.cron, new Date(Math.max(previous, range.from)), through);
+      while (next) {
+        const at = next.getTime();
         if (!slots.get(range.region)?.has(at)) addSlot(range.region, at, true);
+        next = parseNextCronRun(range.cron, next, through);
       }
     }
     const consecutiveMisses = Array.from(gapSlots.values()).some(regionSlots => {

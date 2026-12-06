@@ -36,12 +36,12 @@ d("scheduled gaps in realtime metrics", () => {
     const { rows: [job] } = await pool.query(`
       INSERT INTO eval_jobs (created_by, snapshot, trigger_type, status, target_region, target_tier, site_id, token_dispatch_tier, created_at)
       VALUES ($1, $2, 1, $3, $4, 'public', $5, $6, $7) RETURNING id
-    `, [ownerId, runNow ? { ...snapshot, scheduledRun: null } : snapshot, status, region, site, site ? "public" : null, time(hour)]);
+    `, [ownerId, runNow ? { ...snapshot, scheduledRun: null } : snapshot, status, region, site, site ? "public" : null, time(hour).toISOString()]);
     if (outcome === "result") {
       await pool.query(`
         INSERT INTO eval_results (eval_job_id, provider_id, site_id, created_at, response_latency_median)
         VALUES ($1, $2, $3, $4, 500)
-      `, [job.id, providerId, site, time(hour)]);
+      `, [job.id, providerId, site, time(hour).toISOString()]);
     }
   }
 
@@ -80,7 +80,7 @@ d("scheduled gaps in realtime metrics", () => {
     const { rows: [schedule] } = await pool.query(`
       INSERT INTO eval_schedules (name, eval_flow_id, eval_set_id, region, schedule_type, cron_expression, next_run_at, created_by)
       VALUES ('Hourly', $1, $2, $3, 'recurring', '0 * * * *', $4, $5) RETURNING id
-    `, [flowId, setId, saoPaulo, time(6), ownerId]);
+    `, [flowId, setId, saoPaulo, time(6).toISOString(), ownerId]);
     try {
       expect(segments(await storage.getMainlineMetrics(168, scope))).toEqual([+time(0), +time(5), +time(8)]);
       await pool.query("UPDATE eval_schedules SET is_enabled = false WHERE id = $1", [schedule.id]);

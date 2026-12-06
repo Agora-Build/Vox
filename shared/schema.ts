@@ -688,6 +688,7 @@ export const evalJobs = pgTable("eval_jobs", {
   statusSiteIdx: index("eval_jobs_status_site_idx").on(table.status, table.siteId),
   evalAgentIdx: index("eval_jobs_eval_agent_idx").on(table.evalAgentId),
   scheduleIdx: index("eval_jobs_schedule_idx").on(table.scheduleId),
+  createdAtIdx: index("eval_jobs_created_at_idx").on(table.createdAt),
   strictNetworkIdx: index("eval_jobs_strict_network_idx").on(table.id)
     .where(sql`network_monitoring = 'complete' AND network_changed = false`),
   // Serves the shared-dispatch reap-settle sweep (storage.getReapableSharedJobs):

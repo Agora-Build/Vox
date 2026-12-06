@@ -68,6 +68,8 @@ describe("realtime metrics continuity", () => {
     expect(segmentStarts([result(0, id), result(4, id)], [catchup], 1, id)).toEqual([at(0), at(4)]);
     expect(segmentStarts([result(0, id), result(2.5, id), result(4, id)], [catchup], 1, id))
       .toEqual([at(0), at(0), at(0)]);
+    const monthly = { ...catchup, run: { dueAt: new Date(at(1)).toISOString(), skipped: { cron: "0 1 1 * *", through: new Date(at(23)).toISOString() } } };
+    expect(segmentStarts([result(0, id), result(20, id)], [monthly], 1, id)).toEqual([at(0), at(0)]);
   });
 
   it("uses the actual 24-hour gap even for daily and hourly averages", () => {

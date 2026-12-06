@@ -2696,7 +2696,7 @@ export class DatabaseStorage {
       networkResilience: sql<number | null>`round(avg(${evalResults.networkResilience}))::int`,
       naturalness: sql<number | null>`avg(${evalResults.naturalness})::real`,
       noiseReduction: sql<number | null>`round(avg(${evalResults.noiseReduction}))::int`,
-      createdAt: sql<Date>`${period}`,
+      createdAt: period.mapWith(evalResults.createdAt),
       ...(tagValue ? { tagValue: sql<string>`${tagValue}` } : {}),
     }).from(evalResults);
     const rows = await this.applyTierJoins(tier, base)
