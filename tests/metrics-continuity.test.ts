@@ -53,6 +53,11 @@ describe("realtime metrics continuity", () => {
       .toEqual([at(0), at(0)]);
   });
 
+  it("separates two failed slots when an intervening attempt is still pending or has a filtered result", () => {
+    expect(segmentStarts([result(0), result(4)], [attempt(1), { ...attempt(2), missed: false }, attempt(3)]))
+      .toEqual([at(0), at(0)]);
+  });
+
   it("reads skipped slots from the cron recorded at dispatch", () => {
     const id = "agora";
     const catchup: ScheduledAttempt = {

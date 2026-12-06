@@ -60,45 +60,45 @@ function seriesSegments(times: number[], attempts: readonly ScheduledAttempt[], 
     }
   }
 
-  const misses = Array.from(slots).flatMap(([region, regionSlots]) =>
-    Array.from(regionSlots).filter(([, missed]) => missed).map(([time]) => ({ region, time })),
+  const outcomes = Array.from(slots).flatMap(([region, regionSlots]) =>
+    Array.from(regionSlots, ([time, missed]) => ({ region, time, missed })),
   ).sort((a, b) => a.time - b.time);
   skipped.sort((a, b) => a.from - b.from);
 
   const buckets = new Map<number, number>();
   let segment = times[0];
-  let missIndex = 0;
+  let outcomeIndex = 0;
   let skipIndex = 0;
   let activeSkips: typeof skipped = [];
   for (let index = 0; index < times.length; index++) {
     const time = times[index];
     const previous = times[index - 1] ?? time;
-    const gapMisses = new Map<string | null, Set<number>>();
-    const countMiss = (region: string | null, at: number) => {
-      if (!gapMisses.has(region)) gapMisses.set(region, new Set());
-      return gapMisses.get(region)!.add(at).size;
+    const gapSlots = new Map<string | null, Map<number, boolean>>();
+    const addSlot = (region: string | null, at: number, missed: boolean) => {
+      if (!gapSlots.has(region)) gapSlots.set(region, new Map());
+      gapSlots.get(region)!.set(at, missed);
     };
-    let broken = time - previous >= METRICS_DAY_MS;
-    while (missIndex < misses.length && misses[missIndex].time < time) {
-      const miss = misses[missIndex++];
-      if (miss.time > previous && countMiss(miss.region, miss.time) >= 2) broken = true;
+    const dayGap = time - previous >= METRICS_DAY_MS;
+    while (outcomeIndex < outcomes.length && outcomes[outcomeIndex].time < time) {
+      const outcome = outcomes[outcomeIndex++];
+      if (!dayGap && outcome.time > previous) addSlot(outcome.region, outcome.time, outcome.missed);
     }
     while (skipIndex < skipped.length && skipped[skipIndex].from < time) activeSkips.push(skipped[skipIndex++]);
     activeSkips = activeSkips.filter(range => range.through > previous);
     for (const range of activeSkips) {
-      if (broken) break;
+      if (dayGap) break;
       let at = Math.max(previous, range.from);
       while (true) {
         at = parseNextCronRun(range.cron, new Date(at)).getTime();
         if (at >= time || at > range.through) break;
-        if (slots.get(range.region)?.has(at)) continue;
-        if (countMiss(range.region, at) >= 2) {
-          broken = true;
-          break;
-        }
+        if (!slots.get(range.region)?.has(at)) addSlot(range.region, at, true);
       }
     }
-    if (broken) segment = time;
+    const consecutiveMisses = Array.from(gapSlots.values()).some(regionSlots => {
+      const ordered = Array.from(regionSlots).sort(([a], [b]) => a - b);
+      return ordered.some(([, missed], i) => missed && ordered[i - 1]?.[1]);
+    });
+    if (dayGap || consecutiveMisses) segment = time;
     // Averages keep one point per bucket. A break inside a bucket is drawn at
     // that bucket's boundary, and the detailed view locates the actual gap.
     buckets.set(Math.floor(time / bucketMs) * bucketMs, segment);
