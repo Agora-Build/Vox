@@ -18,6 +18,7 @@ import { format } from "date-fns";
 import { appendRegionScopes, formatRegionScopeSelection } from "@/lib/utils";
 import {
   buildCombinedChartData,
+  buildSegmentedData,
   chartDomainTicks,
   chartRangeDomain,
   clampChartRange,
@@ -32,6 +33,7 @@ import {
   type ChartRange,
   type ChartDomain,
   type CombinedChartRow,
+  type SegmentLineInfo,
   timeDomainBounds,
 } from "@/lib/chart-zoom";
 import { detailWindow, mergeMetricDetail, METRICS_DAY_MS, type MetricsResolution, type MetricsWindow } from "@shared/metrics-window";
@@ -70,6 +72,7 @@ interface EvalResult {
   evalFlowId?: number | null;
   evalFlowName?: string | null;
   resolution?: MetricsResolution;
+  segmentStart?: number;
   /** The job's effective network tags on this board (raw rows); null on aggregated buckets. */
   tags?: Tag[] | null;
   /** With groupBy: the row's value of the grouped tag ("untagged" when none). */
@@ -107,65 +110,6 @@ interface HealthData {
   agents: { total: number; online: number; offline: number };
 }
 
-
-// Connect consecutive points into one line when they're within this window;
-// break into a separate segment only when the gap is longer (a real outage).
-const GAP_MS = 6 * 60 * 60 * 1000; // 6 hours
-
-interface SegmentLineInfo {
-  segKey: string;
-  name: string;
-  stroke: string;
-  showLegend: boolean;
-  /** Indices of data points that have values in this segment */
-  dataIndices: number[];
-}
-
-/**
- * Pre-compute segmented data: splits each provider's series at gaps longer than GAP_MS.
- * Returns a new data array with segment keys baked in, plus line descriptors.
- */
-function buildSegmentedData(
-  data: CombinedChartRow[],
-  providers: Array<{ dataKey: string; name: string; stroke: string }>,
-  gapMs = GAP_MS,
-): { rows: CombinedChartRow[]; lines: SegmentLineInfo[] } {
-  const rows = data.map(r => ({ ...r }));
-  const lines: SegmentLineInfo[] = [];
-
-  for (const { dataKey, name, stroke } of providers) {
-    let segment: SegmentLineInfo | null = null;
-    let segmentIndex = -1;
-    let lastTime = -1;
-    let lastResolution: string | number | undefined;
-
-    for (let i = 0; i < rows.length; i++) {
-      const value = rows[i][dataKey];
-      if (value == null) continue;
-
-      const resolution = rows[i].resolution;
-      const pointGapMs = resolution === "day" ? 36 * 60 * 60 * 1000 : gapMs;
-      if (!segment || rows[i].rawTime - lastTime > pointGapMs || resolution !== lastResolution) {
-        segmentIndex += 1;
-        segment = {
-          segKey: `${dataKey}_s${segmentIndex}`,
-          name,
-          stroke,
-          showLegend: segmentIndex === 0,
-          dataIndices: [],
-        };
-        lines.push(segment);
-      }
-
-      rows[i][segment.segKey] = value;
-      segment.dataIndices.push(rows[i].chartIndex);
-      lastTime = rows[i].rawTime;
-      lastResolution = resolution;
-    }
-  }
-
-  return { rows, lines };
-}
 
 function visibleSegmentLines(
   lines: SegmentLineInfo[],
@@ -875,16 +819,9 @@ function MetricsSection({ metrics, isLoading, timeRangeLabel, timeRange, regionL
     const tickFormat = isTemporal && chartDomain[1] - chartDomain[0] > 7 * METRICS_DAY_MS ? "MM/dd/yy" : "MM/dd HH:mm";
     return format(new Date(isTemporal ? value : combinedData[index].rawTime), tickFormat);
   }, [chartDomain, combinedData, isTemporal]);
-  const segmentGapMs = GAP_MS;
-
-  // Segment the complete selected range once so line identities stay stable.
-  const responseProviders = useMemo(() => providers.map(p => ({ dataKey: `${p.key}_response`, name: p.name, stroke: p.stroke })), [providers]);
-  const interruptProviders = useMemo(() => providers.map(p => ({ dataKey: `${p.key}_interrupt`, name: p.name, stroke: p.stroke })), [providers]);
-  const tsrProviders = useMemo(() => providers.map(p => ({ dataKey: `${p.key}_tsr`, name: p.name, stroke: p.stroke })), [providers]);
-
-  const responseChart = useMemo(() => buildSegmentedData(combinedData, responseProviders, segmentGapMs), [combinedData, responseProviders, segmentGapMs]);
-  const interruptChart = useMemo(() => buildSegmentedData(combinedData, interruptProviders, segmentGapMs), [combinedData, interruptProviders, segmentGapMs]);
-  const tsrChart = useMemo(() => buildSegmentedData(combinedData, tsrProviders, segmentGapMs), [combinedData, segmentGapMs, tsrProviders]);
+  const responseChart = useMemo(() => buildSegmentedData(combinedData, providers, "response"), [combinedData, providers]);
+  const interruptChart = useMemo(() => buildSegmentedData(combinedData, providers, "interrupt"), [combinedData, providers]);
+  const tsrChart = useMemo(() => buildSegmentedData(combinedData, providers, "tsr"), [combinedData, providers]);
   const visibleBounds = useMemo(
     () => isTemporal ? timeDomainBounds(combinedData, chartDomain) : visibleChartRange(chartRange, combinedData.length),
     [chartDomain, chartRange, combinedData, isTemporal],

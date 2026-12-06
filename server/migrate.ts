@@ -96,6 +96,7 @@ const MIGRATIONS: Array<{ version: number; description: string; file: string | n
   { version: 70, description: "Core connection ownership and shared browser viewers", file: "0069_core_connection_routing.sql" },
   { version: 71, description: "Concurrent read-only browser viewer grants", file: "0070_concurrent_browser_viewers.sql" },
   { version: 72, description: "scoped account-session persistence and atomic checkpoint receipts", file: "0071_account_session_persistence.sql" },
+  { version: 73, description: "index scheduled job history for realtime chart gaps", file: "0072_eval_jobs_created_at_index.sql", concurrentIndex: { name: "eval_jobs_created_at_idx", table: "eval_jobs", column: "created_at" } },
 ];
 
 const TARGET_VERSION = MIGRATIONS[MIGRATIONS.length - 1].version;

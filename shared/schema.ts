@@ -563,6 +563,9 @@ export type JobSnapshot = {
   // Conversation transport frozen at creation (design 2026-09-21 §3). Absent on
   // pre-existing snapshots ⇒ treat as "web".
   transport?: "web" | "phone";
+  // The due time consumed by the scheduler and any cron slots it skipped
+  // while catching up. Null marks a manual run launched from a schedule.
+  scheduledRun?: { dueAt: string; skipped?: { cron: string; through: string } } | null;
   // Dispatch/claim backstop for jobs whose frozen configs reference credentials.
   requiresCredentials?: boolean;
   // Opaque marketplace settlement handle stashed by Core after a paid `shared`
@@ -685,6 +688,7 @@ export const evalJobs = pgTable("eval_jobs", {
   statusSiteIdx: index("eval_jobs_status_site_idx").on(table.status, table.siteId),
   evalAgentIdx: index("eval_jobs_eval_agent_idx").on(table.evalAgentId),
   scheduleIdx: index("eval_jobs_schedule_idx").on(table.scheduleId),
+  createdAtIdx: index("eval_jobs_created_at_idx").on(table.createdAt),
   strictNetworkIdx: index("eval_jobs_strict_network_idx").on(table.id)
     .where(sql`network_monitoring = 'complete' AND network_changed = false`),
   // Serves the shared-dispatch reap-settle sweep (storage.getReapableSharedJobs):

@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
   buildCombinedChartData,
+  buildSegmentedData,
   chartDomainTicks,
   chartRangeDomain,
   clampChartRange,
@@ -117,6 +118,23 @@ describe("chart zoom range math", () => {
 });
 
 describe("realtime chart data", () => {
+  it("carries provider breaks into all charts even when a metric is absent at the recovery point", () => {
+    const start = Date.UTC(2026, 0, 1);
+    const metrics = [0, 1, 2, 3].map(hour => ({
+      providerId: "elevenlabs",
+      provider: "ElevenLabs",
+      responseLatency: hour === 2 ? null : 500,
+      interruptLatency: 200,
+      turnSuccessRate: 0.9,
+      timestamp: new Date(start + hour * 3600000).toISOString(),
+      segmentStart: hour < 2 ? start : start + 7200000,
+    }));
+    const { data, providers } = buildCombinedChartData(metrics, new Map());
+    expect(buildSegmentedData(data, providers, "response").lines.map(line => line.dataIndices)).toEqual([[0, 1], [3]]);
+    expect(buildSegmentedData(data, providers, "interrupt").lines.map(line => line.dataIndices)).toEqual([[0, 1], [2, 3]]);
+    expect(buildSegmentedData(data, providers, "tsr").lines.map(line => line.dataIndices)).toEqual([[0, 1], [2, 3]]);
+  });
+
   it("keeps timestamp indices stable when providers with unique times are hidden", () => {
     const metric = (providerId: string, provider: string, timestamp: string): ChartMetric => ({
       providerId,

@@ -39,7 +39,9 @@ function matchesField(expr: string, value: number): boolean {
   return !isNaN(num) && num === value;
 }
 
-export function parseNextCronRun(cronExpression: string, fromDate: Date = new Date()): Date {
+export function parseNextCronRun(cronExpression: string, fromDate?: Date): Date;
+export function parseNextCronRun(cronExpression: string, fromDate: Date, through: Date): Date | null;
+export function parseNextCronRun(cronExpression: string, fromDate: Date = new Date(), through?: Date): Date | null {
   const parts = cronExpression.trim().split(/\s+/);
   if (parts.length !== 5) {
     throw new Error(`Invalid cron expression: ${cronExpression}`);
@@ -54,7 +56,7 @@ export function parseNextCronRun(cronExpression: string, fromDate: Date = new Da
 
   // Search up to 366 days ahead (527040 minutes)
   const limit = 366 * 24 * 60;
-  for (let i = 0; i < limit; i++) {
+  for (let i = 0; i < limit && (!through || next <= through); i++) {
     if (
       matchesField(monthExpr, next.getMonth() + 1) &&
       matchesField(dayOfMonthExpr, next.getDate()) &&
@@ -67,6 +69,8 @@ export function parseNextCronRun(cronExpression: string, fromDate: Date = new Da
     next.setMinutes(next.getMinutes() + 1);
   }
 
+  // Bounded lookups describe actual occurrences, including an empty window.
+  if (through) return null;
   // Fallback: 1 hour from now (should not happen with valid expressions)
   const fallback = new Date(fromDate);
   fallback.setHours(fallback.getHours() + 1);
