@@ -603,7 +603,7 @@ describe("token-selected services", () => {
     expect(r.argvCalls.filter((args) => args[0] === "stop" || args[0] === "rm").every((args) => components.includes(args[1] === "eval" ? "vox-eval-agentd" : "vox-clash-runner"))).toBe(true);
     if (components.length === 0) {
       expect(r.calls).toEqual([]);
-      expect(r.out).toContain("Sample .env");
+      expect(r.out).toContain("Sample vox-agent.env");
     }
     expect(r.tempEntries).toEqual([]);
   });
@@ -711,7 +711,7 @@ describe("private Docker credential files", () => {
 
 describe("Docker argument boundaries and runtime preflight", () => {
 
-  it("loads timeout settings from .env and forwards them only to the eval daemon", () => {
+  it("loads timeout settings from the selected env file and forwards them only to the eval daemon", () => {
     const envFile = path.join(dir, "browser-timeouts.env");
     fs.writeFileSync(envFile, "EVAL_TOKEN=evtest\nCLASH_TOKEN=crtest\nWEB_SESSION_MINT_TIMEOUT_SECONDS=480\nVOX_BROWSER_ASSISTANCE_TIMEOUT_SECONDS=180\n");
     const r = upgrade({ RUNNING_ID: "abc" }, { both: true, defaultEnv: true, args: ["--env", envFile, "--force"] });
@@ -1014,7 +1014,7 @@ describe("command-line state cannot be overridden by env files", () => {
     expect(r.status).toBe(1);
     expect(r.calls).toEqual([]);
     expect(r.out).toContain("without overriding reserved CLI settings");
-    expect(r.out).toContain("Sample .env");
+    expect(r.out).toContain("Sample vox-agent.env");
     expect(r.out).not.toContain("secret-not-for-output");
   });
 });
@@ -1285,8 +1285,9 @@ describe("install/upgrade command dispatch", () => {
     expect(r.out).not.toContain("https://raw.githubusercontent.com/Agora-Build/Vox/main/scripts/vox-manager.sh");
   });
 
-  it("no arguments still use .env and match an explicit vox_agent command", () => {
-    fs.copyFileSync(path.join(dir, "agent.env"), path.join(dir, ".env"));
+  it("no arguments use vox-agent.env and match an explicit vox_agent command", () => {
+    fs.copyFileSync(path.join(dir, "agent.env"), path.join(dir, "vox-agent.env"));
+    fs.writeFileSync(path.join(dir, ".env"), "CLASH_TOKEN=wrong-legacy-token\n");
     const env = { RUNNING_ID: "abc", RUNNING_IMAGE: IMAGE_OLD, LATEST_IMAGE: IMAGE_NEW };
     const implicit = upgrade(env, { defaultEnv: true });
     const explicit = upgrade(env, { command: true, defaultEnv: true });
@@ -1294,11 +1295,13 @@ describe("install/upgrade command dispatch", () => {
     expect(explicit.status).toBe(0);
     expect(implicit.out).not.toContain("Manual download");
     expect(explicit.out).not.toContain("Manual download");
+    expect(implicit.calls).toContain("docker pull ghcr.io/agora-build/vox-eval-agentd:latest");
+    expect(implicit.calls.join("\n")).not.toContain("vox-clash-runner");
     expect(implicit.comparableCalls).toEqual(explicit.comparableCalls);
   });
 
-  it("no arguments install latest on a new host using .env in the current directory", () => {
-    fs.copyFileSync(path.join(dir, "agent.env"), path.join(dir, ".env"));
+  it("no arguments install latest on a new host using vox-agent.env in the current directory", () => {
+    fs.copyFileSync(path.join(dir, "agent.env"), path.join(dir, "vox-agent.env"));
     const r = upgrade({}, { defaultEnv: true, answers: "y\n" });
     expect(r.status).toBe(0);
     expect(r.out).not.toContain("Manual download");
@@ -1313,7 +1316,7 @@ describe("install/upgrade command dispatch", () => {
   it.each([false, true])("--env selects the specified file with spaces (implicit command: %s)", (implicit) => {
     const envFile = path.join(dir, "agent config.env");
     fs.copyFileSync(path.join(dir, "agent.env"), envFile);
-    fs.writeFileSync(path.join(dir, ".env"), "CLASH_TOKEN=wrong-default\n");
+    fs.writeFileSync(path.join(dir, "vox-agent.env"), "CLASH_TOKEN=wrong-default\n");
     const r = upgrade({ RUNNING_ID: "abc", RUNNING_IMAGE: IMAGE_NEW }, {
       defaultEnv: true, command: !implicit, args: ["--env", envFile],
     });
@@ -1406,9 +1409,9 @@ describe("selected Docker image versions and rollback", () => {
     expect(r.out).toContain("Already running the selected image (ghcr.io/agora-build/vox-eval-agentd:7c3b1a2)");
   });
 
-  it("loads per-service versions from the current directory's .env with no arguments", () => {
+  it("loads per-service versions from the current directory's vox-agent.env with no arguments", () => {
     const env = { RUNNING_ID: "abc" };
-    fs.writeFileSync(path.join(dir, ".env"), "EVAL_TOKEN=evtest\nCLASH_TOKEN=crtest\nEVAL_VERSION=eval-build\nCLASH_VERSION=clash-build\n");
+    fs.writeFileSync(path.join(dir, "vox-agent.env"), "EVAL_TOKEN=evtest\nCLASH_TOKEN=crtest\nEVAL_VERSION=eval-build\nCLASH_VERSION=clash-build\n");
     const implicit = upgrade(env, { defaultEnv: true, both: true });
     expect(implicit.status).toBe(0);
     expect(implicit.calls).toContain("docker pull ghcr.io/agora-build/vox-eval-agentd:eval-build");

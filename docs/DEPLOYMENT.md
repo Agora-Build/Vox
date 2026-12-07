@@ -744,7 +744,7 @@ node dist/migrate.cjs
 
 Vox itself is one container, but a full deployment also runs:
 
-- **Eval agents** — run the evals, on hosts in each region. Install and upgrade with `scripts/vox-manager.sh [vox_agent] [--env env-file]` (reads `EVAL_TOKEN` and `VOX_SERVER` from an env file; see the README). With no arguments, it uses `vox_agent`, `latest`, and `.env` in the current working directory. Use `scripts/vox-manager.sh self` to update only the local script; it does not read the env file, require Docker or change running containers. Agents also run **Tools → Analyze** (uploaded recordings): an agent takes those only once it reports the `analyze` capability, which the agent image does from the release that added Analyze. Upgrade the public agents with that release, or uploads stay queued and fail after 24 hours. `vox-manager.sh` also detects the host's network link (wifi/ethernet/cellular) and passes it to the container as `VOX_LINK_TYPE` — a container only sees its own veth, not the host's NIC, so this is how `link` is reported at all for a Dockerized agent. Set `VOX_LINK_TYPE` by hand only for an agent not upgraded through that script (e.g. a manual `docker run`); an unrecognized value is ignored, not an error. The value is baked into the container when `vox-manager.sh` creates it and is refreshed only when the script recreates the container — after a host changes its link (e.g. moves from Ethernet to Wi-Fi or a cellular modem), re-run `vox-manager.sh`, or set `VOX_LINK_TYPE` by hand. Without it, a containerized agent reports no `link` at all: inside the container the default route is a virtual veth with nothing behind it to detect.
+- **Eval agents** — run the evals, on hosts in each region. Install and upgrade with `scripts/vox-manager.sh [vox_agent] [--env env-file]` (reads `EVAL_TOKEN` and `VOX_SERVER` from an env file; see the README). Both command forms read `vox-agent.env` from the current working directory and default to the `latest` image. Use `scripts/vox-manager.sh self` to update only the local script; it does not read the env file, require Docker or change running containers. Agents also run **Tools → Analyze** (uploaded recordings): an agent takes those only once it reports the `analyze` capability, which the agent image does from the release that added Analyze. Upgrade the public agents with that release, or uploads stay queued and fail after 24 hours. `vox-manager.sh` also detects the host's network link (wifi/ethernet/cellular) and passes it to the container as `VOX_LINK_TYPE` — a container only sees its own veth, not the host's NIC, so this is how `link` is reported at all for a Dockerized agent. Set `VOX_LINK_TYPE` by hand only for an agent not upgraded through that script (e.g. a manual `docker run`); an unrecognized value is ignored, not an error. The value is baked into the container when `vox-manager.sh` creates it and is refreshed only when the script recreates the container — after a host changes its link (e.g. moves from Ethernet to Wi-Fi or a cellular modem), re-run `vox-manager.sh`, or set `VOX_LINK_TYPE` by hand. Without it, a containerized agent reports no `link` at all: inside the container the default route is a virtual veth with nothing behind it to detect.
 - **Auth-session broker** and **REST broker** — sidecars (Dockerfile targets `broker` and `rest-broker` in `vox_eval_agentd/Dockerfile`) that log in to target sites and make API calls on behalf of evals, so credentials never reach an eval agent. Each registers with Vox using `VOX_CORE_URL` and a `BROKER_REG_TOKEN` minted in **Console → Brokers**, and must be reachable only on the internal network. `BROKER_ADVERTISE_URL` is the address **Vox** uses to call the broker, so it must resolve from the Vox container: on Coolify that is the broker's network alias, not its application UUID. Vox checks it when the broker registers and every minute after; **Console → Brokers** shows the result in the **From Core** column, with the reason when it can't connect.
 
 ### Selecting an agent image / rollback
@@ -764,8 +764,10 @@ in one env file. Only a tag or digest is accepted, never a full image URL or a
 different repository. A missing token leaves that service untouched, including
 ignoring its version. All enabled versions are validated before Docker operations.
 
-Omit `--env` to load `.env` from the current working directory. Positional env-file
-paths still work for compatibility, but cannot be combined with `--env`.
+Both `scripts/vox-manager.sh` and `scripts/vox-manager.sh vox_agent` load
+`vox-agent.env` from the current working directory by default. For a host with
+agent configuration in `.env`, move those settings to `vox-agent.env` or pass
+`--env .env` explicitly. Specify a file either as a positional path or with `--env`.
 
 All enabled images are pulled and resolved before any container is stopped.
 Containers launch by the verified
@@ -871,7 +873,7 @@ containers and unknown health (including missing endpoints, HTTP errors and
 malformed JSON) are retried for five minutes, then require explicit force-stop
 confirmation. No/EOF leaves the container running.
 
-Use `scripts/vox-manager.sh vox_agent --env /path/to/.env --force` for explicit
+Use `scripts/vox-manager.sh vox_agent --force` for explicit
 unattended installation/replacement. This skips health waits and confirmation
 prompts, including replacement without a previous DialF mount. **Active
 evaluations can be interrupted and phone capability can be lost.** Native-state
@@ -983,7 +985,7 @@ Update the manager on each host with `./vox-manager.sh self`.
 | Core | `./vox-manager.sh vox` | `vox-core.env` | `VOX_CORE_VERSION` |
 | Auth-session broker | `./vox-manager.sh broker auth-session` | `vox-auth-session-broker.env` | `VOX_BROKER_VERSION` |
 | REST broker | `./vox-manager.sh broker rest` | `vox-rest-broker.env` | `VOX_BROKER_VERSION` |
-| Eval agent and Clash runner | `./vox-manager.sh vox_agent` | `.env` | `EVAL_VERSION`, `CLASH_VERSION` |
+| Eval agent and Clash runner | `./vox-manager.sh vox_agent` | `vox-agent.env` | `EVAL_VERSION`, `CLASH_VERSION` |
 
 Use `--env` for a different file. Each version setting accepts an official image
 tag or `sha256:` manifest digest and defaults to `latest`. Pin the versions for

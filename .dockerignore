@@ -4,6 +4,7 @@ dist
 .gitignore
 *.md
 .env*
+**/vox-agent.env
 .vscode
 coverage
 tests
