@@ -64,7 +64,7 @@ test("restores independent Jobs and Schedules filters through navigation and rel
   await mockJobsAndSchedules(page);
   await page.goto(jobsPath);
 
-  const visibleJobs = page.getByRole("checkbox", { name: "All visible jobs" });
+  const visibleJobs = page.getByRole("switch", { name: "All visible jobs" });
   const help = page.getByRole("button", { name: "About All visible jobs" });
   await expect(visibleJobs).toBeVisible();
   await expect(visibleJobs).not.toBeChecked();
@@ -139,7 +139,8 @@ test("restores independent Jobs and Schedules filters through navigation and rel
   await expect(page.getByRole("row")).toHaveCount(5);
   await page.getByRole("tab", { name: "Jobs" }).click();
   await expect(visibleJobs).toBeChecked();
-  await visibleJobs.uncheck();
+  await visibleJobs.press("Space");
+  await expect(visibleJobs).toBeFocused();
   await expect(visibleJobs).not.toBeChecked();
   await expect(page).toHaveURL(jobsPath);
 });
@@ -158,7 +159,7 @@ test.describe("Jobs on a narrow touch screen", () => {
   test("the scope help opens on tap", async ({ page }) => {
     await mockJobsAndSchedules(page);
     await page.goto(jobsPath);
-    await expect(page.getByRole("checkbox", { name: "All visible jobs" })).toBeVisible();
+    await expect(page.getByRole("switch", { name: "All visible jobs" })).toBeVisible();
     const help = page.getByRole("button", { name: "About All visible jobs" });
     await help.tap();
     const explanation = page.getByRole("dialog", { name: "About All visible jobs" });
