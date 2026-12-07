@@ -625,11 +625,21 @@ describe("management command dispatch", () => {
     const result = run(args);
     expect(result.status).toBe(1);
     expect(result.out).toContain("env file not found: vox-agent.env");
+    expect(result.out).toContain("move them to vox-agent.env or pass --env .env");
     expect(result.out).toContain("Sample vox-agent.env");
     expect(result.out).toContain("EVAL_TOKEN=your-eval-agent-token");
     expect(result.out).toContain("CLASH_TOKEN=your-clash-runner-token");
     expect(fs.existsSync(path.join(dir, "vox-agent.env"))).toBe(false);
     expect(fs.existsSync(executed)).toBe(false);
+    expect(result.calls).toBe("");
+  });
+
+  it("reports a missing positional vox-agent.env as an env file error", () => {
+    fs.unlinkSync(path.join(dir, "vox-agent.env"));
+    const result = run(["vox-agent.env"]);
+    expect(result.status).toBe(1);
+    expect(result.out).toContain("env file not found: vox-agent.env");
+    expect(result.out).toContain("Sample vox-agent.env");
     expect(result.calls).toBe("");
   });
 

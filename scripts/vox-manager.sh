@@ -698,7 +698,7 @@ case "${1:-}" in
     ""|-*) ;;
     *)
         # Preserve the original positional env-file invocation, not unknown commands.
-        if [ ! -f "$1" ] && [[ "$1" != */* && "$1" != .env* ]]; then
+        if [ ! -f "$1" ] && [[ "$1" != */* && "$1" != .env* && "$1" != vox-agent.env ]]; then
             echo "Error: unknown command: $1" >&2
             usage >&2
             exit 2
@@ -783,6 +783,9 @@ readonly WAIT_TIMEOUT POLL_INTERVAL
 ENV_FILE="${manager_env_file:-vox-agent.env}"
 
 if [ ! -f "$ENV_FILE" ]; then
+    if [ -z "$manager_env_file" ] && [ -f .env ]; then
+        echo "Found .env. If it contains the agent settings, move them to vox-agent.env or pass --env .env." >&2
+    fi
     env_config_error "env file not found: $ENV_FILE"
 fi
 
