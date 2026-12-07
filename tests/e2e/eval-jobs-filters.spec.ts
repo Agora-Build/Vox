@@ -64,10 +64,12 @@ test("restores independent Jobs and Schedules filters through navigation and rel
   await mockJobsAndSchedules(page);
   await page.goto(jobsPath);
 
-  const myJobs = page.getByRole("radio", { name: "Jobs I started" });
-  const visibleJobs = page.getByRole("radio", { name: "All visible jobs" });
+  const visibleJobs = page.getByRole("checkbox", { name: "All visible jobs" });
   const help = page.getByRole("button", { name: "About All visible jobs" });
-  await expect(myJobs).toBeChecked();
+  await expect(visibleJobs).toBeVisible();
+  await expect(visibleJobs).not.toBeChecked();
+  await expect(page.getByText("Job scope", { exact: true })).toHaveCount(0);
+  await expect(page.getByText("Jobs I started", { exact: true })).toHaveCount(0);
   const historyLength = await page.evaluate(() => history.length);
   await help.hover();
   await expect(page.getByRole("tooltip")).toContainText("every eval job you have permission to view");
@@ -75,7 +77,8 @@ test("restores independent Jobs and Schedules filters through navigation and rel
   await expect(page.getByRole("dialog", { name: "About All visible jobs" })).toContainText("Vox admins can view all eval jobs");
   await page.keyboard.press("Escape");
 
-  await visibleJobs.click();
+  await page.getByText("All visible jobs", { exact: true }).click();
+  await expect(visibleJobs).toBeChecked();
   await select(page, "Time range", "Last 7 days");
   await select(page, "Status", "Failed");
   await select(page, "Region", "Seattle, United States \u00b7 North America");
@@ -134,6 +137,11 @@ test("restores independent Jobs and Schedules filters through navigation and rel
   await expect(page.getByRole("row", { name: /Mumbai expired/ })).toBeVisible();
   await page.getByRole("button", { name: "Clear filters" }).click();
   await expect(page.getByRole("row")).toHaveCount(5);
+  await page.getByRole("tab", { name: "Jobs" }).click();
+  await expect(visibleJobs).toBeChecked();
+  await visibleJobs.uncheck();
+  await expect(visibleJobs).not.toBeChecked();
+  await expect(page).toHaveURL(jobsPath);
 });
 
 test("a saved page beyond the result count returns to the last page", async ({ page }) => {
@@ -150,7 +158,7 @@ test.describe("Jobs on a narrow touch screen", () => {
   test("the scope help opens on tap", async ({ page }) => {
     await mockJobsAndSchedules(page);
     await page.goto(jobsPath);
-    await expect(page.getByRole("radio", { name: "Jobs I started" })).toBeVisible();
+    await expect(page.getByRole("checkbox", { name: "All visible jobs" })).toBeVisible();
     const help = page.getByRole("button", { name: "About All visible jobs" });
     await help.tap();
     const explanation = page.getByRole("dialog", { name: "About All visible jobs" });
