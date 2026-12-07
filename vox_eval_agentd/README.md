@@ -242,7 +242,7 @@ Assistance never exceeds `WEB_SESSION_MINT_TIMEOUT_SECONDS` (login default and
 ceiling: 600 seconds), or the broker's actual shorter child budget. The updated
 daemon waits up to 640 seconds for a brokered session; older agents still stop
 after 240 seconds and must be upgraded before extending login past 200 seconds.
-Both settings can be placed in the manager's `.env`; run `vox-manager.sh` to
+Set both variables in `vox-agent.env` and run `vox-manager.sh` to
 apply them, including when the image is unchanged. A separately deployed broker
 needs its own environment configured; Core also reads the login timeout. Normal
 job deadlines still apply. Active web cancellation is claim-fenced and repeated

@@ -307,7 +307,7 @@ always wins; increasing assistance does not extend an existing deadline.
 Internal broker and cross-Core HTTP calls use their explicit abort deadlines,
 not Node's shorter default five-minute response-header timeout.
 
-For `vox-manager.sh`, put these in the selected `.env`, then run the manager:
+Set these variables in `vox-agent.env` and run `vox-manager.sh`.
 
 ```dotenv
 WEB_SESSION_MINT_TIMEOUT_SECONDS=600

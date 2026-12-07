@@ -64,7 +64,7 @@ beforeEach(() => {
   fs.copyFileSync(SCRIPT, installed);
   fs.chmodSync(installed, 0o750);
   fs.writeFileSync(fixture, UPDATED);
-  fs.writeFileSync(path.join(dir, ".env"), 'touch "$VM_EXECUTED"\nexit 99\n');
+  fs.writeFileSync(path.join(dir, "vox-agent.env"), 'touch "$VM_EXECUTED"\nexit 99\n');
   fs.writeFileSync(path.join(dir, "bin", "docker"), '#!/bin/bash\necho docker >> "$VM_LOG"\nexit 98\n', { mode: 0o755 });
   fs.writeFileSync(path.join(dir, "bin", "curl"), `#!/bin/bash
 ${CAPTURE_CHILD_ENV}
@@ -515,7 +515,7 @@ describe("management command dispatch", () => {
 
   it.each([
     ["--help"], ["-h"], ["help"], ["vox_agent", "--help"], ["vox_agent", "-h"],
-  ].map((args) => ({ args })))("$args documents all commands without reading .env or calling external services", ({ args }) => {
+  ].map((args) => ({ args })))("$args documents all commands without reading vox-agent.env or calling external services", ({ args }) => {
     const result = run(args);
     expect(result.status).toBe(0);
     expect(result.out).toContain("vox_agent");
@@ -525,7 +525,7 @@ describe("management command dispatch", () => {
     expect(result.out).toContain("--env");
     expect(result.out).toContain("--force");
     expect(result.out).toContain("may interrupt evals");
-    expect(result.out).toContain("current working directory");
+    expect(result.out).toContain("load vox-agent.env from the current working directory");
     expect(result.out).toContain("self");
     expect(result.out).toContain("vox check-env");
     expect(result.out.match(/Manual download/g)).toHaveLength(1);
@@ -541,7 +541,7 @@ describe("management command dispatch", () => {
     expect(fs.existsSync(executed)).toBe(false);
   });
 
-  it("vox requires its own env file before reading .env, downloading or checking Docker", () => {
+  it("vox requires its own env file before reading vox-agent.env, downloading or checking Docker", () => {
     fs.writeFileSync(path.join(dir, "vox"), 'touch "$VM_EXECUTED"\n');
     const result = run(["vox"]);
     expect(result.status).toBe(1);
@@ -569,7 +569,7 @@ describe("management command dispatch", () => {
     ["--version", "a".repeat(129)], ["--version", "x y"], ["--version", "$(touch injected)"],
     ["--version", "old", "--version", "new"], ["--unknown"], ["self", "--version", "old"],
     ["--version", "latest"], ["--version=c64ff76"], ["--version", `sha256:${"a".repeat(64)}`],
-  ])("removed CLI version and unknown arguments %j are rejected before reading .env or calling Docker", (...args) => {
+  ])("removed CLI version and unknown arguments %j are rejected before reading vox-agent.env or calling Docker", (...args) => {
     const result = run(args[0] === "self" ? args : ["vox_agent", ...args]);
     expect(result.status).toBe(2);
     expect(result.out).toContain("Usage:");
@@ -578,7 +578,7 @@ describe("management command dispatch", () => {
     expect(fs.existsSync(executed)).toBe(false);
   });
 
-  it.each(INVALID_ENV_ARGS)("invalid env arguments %j are rejected before reading .env or calling Docker", (...args) => {
+  it.each(INVALID_ENV_ARGS)("invalid env arguments %j are rejected before reading vox-agent.env or calling Docker", (...args) => {
     const result = run(["vox_agent", ...args]);
     expect(result.status).toBe(2);
     expect(result.out).toContain("Usage:");
@@ -587,11 +587,11 @@ describe("management command dispatch", () => {
     expect(fs.existsSync(executed)).toBe(false);
   });
 
-  it("reports a missing explicit env file rather than falling back to .env", () => {
+  it("reports a missing explicit env file rather than falling back to vox-agent.env", () => {
     const result = run(["vox_agent", "--env", "/missing/agent.env"]);
     expect(result.status).toBe(1);
     expect(result.out).toContain("env file not found: /missing/agent.env");
-    expect(result.out).toContain("Sample .env");
+    expect(result.out).toContain("Sample vox-agent.env");
     expect(result.out).toContain("EVAL_TOKEN=your-eval-agent-token");
     expect(result.out).toContain("CLASH_TOKEN=your-clash-runner-token");
     expect(result.calls).toBe("");
@@ -604,13 +604,14 @@ describe("management command dispatch", () => {
     const result = run(["vox_agent", "--env", envFile]);
     expect(result.status).toBe(0);
     expect(result.out).toContain("No EVAL_TOKEN or CLASH_TOKEN");
-    expect(result.out).toContain("Sample .env");
+    expect(result.out).toContain("Sample vox-agent.env");
     expect(result.calls).toBe("");
   });
 
-  it("loads the current directory's .env, never a file found through PATH", () => {
-    fs.writeFileSync(path.join(dir, ".env"), "");
-    fs.writeFileSync(path.join(dir, "bin", ".env"), 'touch "$VM_EXECUTED"\nexit 99\n');
+  it("loads vox-agent.env from the current directory even when .env and a PATH entry exist", () => {
+    fs.writeFileSync(path.join(dir, "vox-agent.env"), "");
+    fs.writeFileSync(path.join(dir, ".env"), 'touch "$VM_EXECUTED"\nexit 99\n');
+    fs.writeFileSync(path.join(dir, "bin", "vox-agent.env"), 'touch "$VM_EXECUTED"\nexit 99\n');
     const result = run([]);
     expect(result.status).toBe(0);
     expect(result.out).toContain("No EVAL_TOKEN or CLASH_TOKEN");
@@ -618,14 +619,27 @@ describe("management command dispatch", () => {
     expect(fs.existsSync(executed)).toBe(false);
   });
 
-  it("a missing default .env prints a sample without creating a file", () => {
-    fs.unlinkSync(path.join(dir, ".env"));
-    const result = run([]);
+  it.each([[], ["vox_agent"]].map((args) => ({ args })))("a missing vox-agent.env for $args prints a sample even when .env exists", ({ args }) => {
+    fs.unlinkSync(path.join(dir, "vox-agent.env"));
+    fs.writeFileSync(path.join(dir, ".env"), 'touch "$VM_EXECUTED"\nexit 99\n');
+    const result = run(args);
     expect(result.status).toBe(1);
-    expect(result.out).toContain("Sample .env");
+    expect(result.out).toContain("env file not found: vox-agent.env");
+    expect(result.out).toContain("move them to vox-agent.env or pass --env .env");
+    expect(result.out).toContain("Sample vox-agent.env");
     expect(result.out).toContain("EVAL_TOKEN=your-eval-agent-token");
     expect(result.out).toContain("CLASH_TOKEN=your-clash-runner-token");
-    expect(fs.existsSync(path.join(dir, ".env"))).toBe(false);
+    expect(fs.existsSync(path.join(dir, "vox-agent.env"))).toBe(false);
+    expect(fs.existsSync(executed)).toBe(false);
+    expect(result.calls).toBe("");
+  });
+
+  it("reports a missing positional vox-agent.env as an env file error", () => {
+    fs.unlinkSync(path.join(dir, "vox-agent.env"));
+    const result = run(["vox-agent.env"]);
+    expect(result.status).toBe(1);
+    expect(result.out).toContain("env file not found: vox-agent.env");
+    expect(result.out).toContain("Sample vox-agent.env");
     expect(result.calls).toBe("");
   });
 
@@ -639,7 +653,7 @@ describe("management command dispatch", () => {
     fs.writeFileSync(envFile, contents);
     const result = run(["--env", envFile]);
     expect(result.status).toBe(1);
-    expect(result.out).toContain("Sample .env");
+    expect(result.out).toContain("Sample vox-agent.env");
     expect(result.out).toContain("EVAL_TOKEN=your-eval-agent-token");
     expect(result.out).toContain("CLASH_TOKEN=your-clash-runner-token");
     expect(result.out).not.toContain("secret-not-for-output");
@@ -653,7 +667,7 @@ describe("management command dispatch", () => {
     fs.writeFileSync(envFile, `EVAL_TOKEN=secret-not-for-output\n${setting}\n`);
     const result = run(["--env", envFile]);
     expect(result.status).toBe(1);
-    expect(result.out).toContain("Sample .env");
+    expect(result.out).toContain("Sample vox-agent.env");
     expect(result.out).not.toContain("secret-not-for-output");
     expect(result.calls).toBe("");
   });
@@ -699,7 +713,7 @@ describe("atomic self-update", () => {
     expect(fs.existsSync(path.join(dir, "vox-manager.sh"))).toBe(false);
   });
 
-  it("replaces only the installed script, preserving permissions, without .env, Docker or executing the download", () => {
+  it("replaces only the installed script, preserving permissions, without vox-agent.env, Docker or executing the download", () => {
     const result = run(["self"]);
     expect(result.status).toBe(0);
     expect(result.out).toContain("Updated script:");
@@ -713,7 +727,7 @@ describe("atomic self-update", () => {
   });
 
   it("works with no env file at all", () => {
-    fs.unlinkSync(path.join(dir, ".env"));
+    fs.unlinkSync(path.join(dir, "vox-agent.env"));
     expect(run(["self"]).status).toBe(0);
     expect(fs.readFileSync(installed, "utf8")).toBe(UPDATED);
   });

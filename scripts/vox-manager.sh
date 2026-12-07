@@ -25,20 +25,20 @@ set +a
 export -n EVAL_TOKEN CLASH_TOKEN AGENT_TOKEN RUNNER_TOKEN
 
 usage() {
-    echo "Usage: $0 [vox_agent] [--env path/to/.env] [--force]"
+    echo "Usage: $0 [vox_agent] [--env path/to/vox-agent.env] [--force]"
     echo "       $0 vox [--env path/to/vox-core.env]"
     echo "       $0 vox check-env [--env path/to/vox-core.env]"
     echo "       $0 broker {auth-session|rest} [--env path/to/broker.env]"
     echo "       $0 self"
     echo ""
     echo "  vox_agent  Install, upgrade or roll back agent/runner containers (default command)."
-    echo "  --env      Env file to load (default: .env in the current working directory)."
+    echo "  --env      Select a different env file for the command."
     echo "  --force    Skip health waits and confirm install/replacement; may interrupt evals or remove DialF support."
-    echo "  self       Update this script from the official Vox main branch; no Docker or .env needed."
+    echo "  self       Update this script from the official Vox main branch without Docker or an env file."
     echo "  vox        Install or upgrade Core using ./vox-core.env by default. Upgrades back up PostgreSQL."
     echo "  vox check-env  Validate the Core env file without deploying."
     echo "  broker     Install or upgrade a broker using ./vox-auth-session-broker.env or ./vox-rest-broker.env."
-    echo "  No arguments installs/upgrades vox_agent using .env in the current directory."
+    echo "  Both $0 and $0 vox_agent load vox-agent.env from the current working directory by default."
     echo "  EVAL_TOKEN selects eval; CLASH_TOKEN selects Clash. Missing/empty tokens leave that service untouched."
     echo "  EVAL_VERSION / CLASH_VERSION select each service's image tag or sha256 manifest digest (default: latest)."
     echo "  WEB_SESSION_MINT_TIMEOUT_SECONDS sets the login budget (default/max: 600s)."
@@ -82,7 +82,7 @@ RECOVERY
 
 print_env_sample() {
     printf '%s\n' \
-        'Sample .env (placeholders only; no file is created):' \
+        'Sample vox-agent.env (placeholders only, no file is created)' \
         '# Omit or leave a token empty to leave that service untouched.' \
         'EVAL_TOKEN=your-eval-agent-token' \
         'EVAL_VERSION=latest' \
@@ -95,7 +95,8 @@ print_env_sample() {
         'WEB_SESSION_MINT_TIMEOUT_SECONDS=600' \
         'VOX_BROWSER_ASSISTANCE_TIMEOUT_SECONDS=120' \
         '' \
-        'Use KEY=value assignments; quote values containing spaces. Keep .env private (chmod 600 .env).'
+        'Use KEY=value assignments and quote values containing spaces.' \
+        'Keep the file private (chmod 600 vox-agent.env).'
 }
 
 env_config_error() {
@@ -697,7 +698,7 @@ case "${1:-}" in
     ""|-*) ;;
     *)
         # Preserve the original positional env-file invocation, not unknown commands.
-        if [ ! -f "$1" ] && [[ "$1" != */* && "$1" != .env* ]]; then
+        if [ ! -f "$1" ] && [[ "$1" != */* && "$1" != .env* && "$1" != vox-agent.env ]]; then
             echo "Error: unknown command: $1" >&2
             usage >&2
             exit 2
@@ -779,9 +780,12 @@ WAIT_TIMEOUT=300  # 5 minutes
 POLL_INTERVAL=10
 readonly WAIT_TIMEOUT POLL_INTERVAL
 
-ENV_FILE="${manager_env_file:-.env}"
+ENV_FILE="${manager_env_file:-vox-agent.env}"
 
 if [ ! -f "$ENV_FILE" ]; then
+    if [ -z "$manager_env_file" ] && [ -f .env ]; then
+        echo "Found .env. If it contains the agent settings, move them to vox-agent.env or pass --env .env." >&2
+    fi
     env_config_error "env file not found: $ENV_FILE"
 fi
 
@@ -987,7 +991,7 @@ if ! docker_err=$(docker info 2>&1 >/dev/null); then
         echo "Error: no permission to use Docker as user '$(id -un)'."
         echo "       Add the user to the docker group (sudo usermod -aG docker $(id -un), then log out"
         echo "       and back in), or run this with sudo — but if this agent uses DialF, run it as the"
-        echo "       user running dialfd, or set DIALF_SOCKET in .env (sudo can't see that user's socket)."
+        echo "       user running dialfd, or set DIALF_SOCKET in $ENV_FILE (sudo can't see that user's socket)."
     else
         echo "Error: can't reach the Docker daemon: $(echo "$docker_err" | head -1)"
     fi
@@ -1020,9 +1024,9 @@ dialf_not_found_reason() {
     me=$(id -un)
     if [ "$owner_uid" != "$(id -u)" ]; then
         echo "dialfd is running as '$owner', but this script runs as '$me' and has no permission to see"
-        echo "its socket. Run this as '$owner' (not with sudo), or set DIALF_SOCKET=/path/to/dialfd.sock in .env."
+        echo "its socket. Run this as '$owner' (not with sudo), or set DIALF_SOCKET=/path/to/dialfd.sock in $ENV_FILE."
     else
-        echo "dialfd is running, but its socket isn't in the usual places — set DIALF_SOCKET in .env to"
+        echo "dialfd is running, but its socket isn't in the usual places — set DIALF_SOCKET in $ENV_FILE to"
         echo "its control_socket (see ~/.config/dialf/config.yaml)."
     fi
 }
@@ -1392,7 +1396,7 @@ for name in "${!images[@]}"; do
         echo "         but no dialfd socket is found now — a new container WON'T take phone jobs."
         reason=$(dialf_not_found_reason)
         if [ -n "$reason" ]; then echo "$reason" | sed 's/^/         /'
-        else echo "         Is dialfd running? Start it, or set DIALF_SOCKET=/path/to/dialfd.sock in .env."; fi
+        else echo "         Is dialfd running? Start it, or set DIALF_SOCKET=/path/to/dialfd.sock in $ENV_FILE."; fi
         if [ -n "$manager_force" ]; then
             echo "         --force confirms replacement without DialF support."
             choice=y
@@ -1497,7 +1501,7 @@ for name in "${!images[@]}"; do
         else
             echo "WARNING: EVAL_FRAMEWORK='$EVAL_FRAMEWORK' is not supported (voice-agent-tester was"
             echo "         removed; aeval is the only framework) — ignoring it and using aeval."
-            echo "         Remove the line from your .env to silence this."
+            echo "         Remove the line from $ENV_FILE to silence this."
         fi
     fi
     [ -n "${VOX_AGENT_NAME:-}" ] && env_args+=(-e "VOX_AGENT_NAME=$VOX_AGENT_NAME")
@@ -1562,7 +1566,7 @@ for name in "${!images[@]}"; do
             else
                 echo "DialF not detected: this agent won't take Phone vs Agent jobs (fine if it only runs"
                 echo "web evals). To enable them, start dialfd with a phone connected and re-run this, or set"
-                echo "DIALF_SOCKET=/path/to/dialfd.sock in .env."
+                echo "DIALF_SOCKET=/path/to/dialfd.sock in $ENV_FILE."
             fi
         fi
 

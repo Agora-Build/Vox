@@ -288,7 +288,7 @@ Keep migration SQL plain (`CREATE TABLE`, `ALTER TABLE`); each migration runs ex
 | `./scripts/full-tests-run.sh` | The full gate: unit + audio + E2E |
 | `./scripts/dev-local-run.sh start` | Start the local environment |
 | `./scripts/dev-local-run.sh clean-test-data --yes` | Remove leftover test data from the local database |
-| `./scripts/vox-manager.sh [vox_agent] [--env path/to/.env]` | Install, upgrade or roll back eval agent and/or clash runner containers |
+| `./scripts/vox-manager.sh [vox_agent] [--env env-file]` | Install, upgrade or roll back eval agent and/or clash runner containers |
 | `./scripts/vox-manager.sh vox [--env path/to/vox-core.env]` | Install Core on a Docker host with an existing Vox database |
 | `./scripts/vox-manager.sh broker auth-session` or `./scripts/vox-manager.sh broker rest` | Install a broker on the Core network |
 | `./scripts/vox-manager.sh self` | Update the management script itself, without touching containers |
@@ -307,22 +307,25 @@ curl -fsSL -o vox-manager.sh \
 chmod +x vox-manager.sh
 ```
 
-Create an env file with the token(s) for the containers you want to manage:
+Create `vox-agent.env` with the tokens for the containers you want to manage.
 
 ```bash
-cat > .env << 'EOF'
+(
+  umask 077
+  cat > vox-agent.env << 'EOF'
 EVAL_TOKEN=your-eval-agent-token
 EVAL_VERSION=latest
 CLASH_TOKEN=your-clash-runner-token
 CLASH_VERSION=latest
 VOX_SERVER=https://vox.agora.build
 EOF
+)
 
-./vox-manager.sh                                # install/upgrade using .env in the current directory
+./vox-manager.sh                                # install/upgrade using ./vox-agent.env
 ./vox-manager.sh vox_agent                      # same default behavior
-./vox-manager.sh vox_agent --env /path/to/.env   # or a specific file
-./vox-manager.sh vox_agent --env /path/to/.env --force # unattended; may interrupt active evaluations
-./vox-manager.sh self                           # update this script only; no .env or Docker required
+./vox-manager.sh vox_agent --env /path/to/agent.env
+./vox-manager.sh vox_agent --force              # unattended and may interrupt active evaluations
+./vox-manager.sh self                           # update the script
 ```
 
 In a checkout, use `./scripts/vox-manager.sh` instead. Only containers with a token
@@ -415,10 +418,9 @@ existing containers untouched. Docker env, mount, and device arguments use array
 so quoted env-file values containing whitespace, globs or option-like text remain
 literal values (for example, `VOX_AGENT_NAME='My phone agent'`).
 
-Running `./vox-manager.sh` without arguments defaults to `vox_agent` and `.env` in
-the **current working directory**, not the script's directory. Use
-`--env /path/to/.env` to select a different file. Paths containing spaces must be
-quoted.
+Both `./vox-manager.sh` and `./vox-manager.sh vox_agent` read `vox-agent.env` in
+the **current working directory**. To keep using an existing `.env`, pass
+`--env .env` explicitly. Quote paths that contain spaces.
 
 Set `EVAL_VERSION` and `CLASH_VERSION` in the env file to select each service's
 image independently. Missing/empty versions default to `latest`. To install or
