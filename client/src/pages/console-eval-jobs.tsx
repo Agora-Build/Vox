@@ -11,7 +11,7 @@ import { AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent, 
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
-import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
+import { Checkbox } from "@/components/ui/checkbox";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip";
 import { Pagination, PaginationContent, PaginationItem, PaginationLink, PaginationNext, PaginationPrevious, PaginationEllipsis } from "@/components/ui/pagination";
@@ -549,26 +549,13 @@ function JobsTab({ view }: { view: EvalJobsView }) {
           </Button>
         )}
 
-        <div className="flex flex-wrap items-center gap-2 sm:ml-auto">
-          <span id="job-scope-label" className="text-sm text-muted-foreground">Job scope</span>
-          <ToggleGroup
-            type="single"
-            role="radiogroup"
-            aria-labelledby="job-scope-label"
-            value={scope}
-            onValueChange={(value) => {
-              if (value === "mine" || value === "visible") changeFilters({ scope: value });
-            }}
-            size="sm"
-            className="gap-0 rounded-md border bg-muted/50 p-0.5"
-          >
-            <ToggleGroupItem value="mine" className="px-2.5 data-[state=on]:bg-background data-[state=on]:text-foreground data-[state=on]:shadow-sm">
-              Jobs I started
-            </ToggleGroupItem>
-            <ToggleGroupItem value="visible" className="px-2.5 data-[state=on]:bg-background data-[state=on]:text-foreground data-[state=on]:shadow-sm">
-              All visible jobs
-            </ToggleGroupItem>
-          </ToggleGroup>
+        <div className="flex items-center gap-2 sm:ml-auto">
+          <Checkbox
+            id="jobs-all-visible"
+            checked={scope === "visible"}
+            onCheckedChange={(checked) => changeFilters({ scope: checked === true ? "visible" : "mine" })}
+          />
+          <Label htmlFor="jobs-all-visible" className="cursor-pointer">All visible jobs</Label>
           <Popover>
             <TooltipProvider>
               <Tooltip>
