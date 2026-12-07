@@ -8,7 +8,7 @@ import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } f
 import { ArrowLeft, Download, CheckCircle, XCircle, Loader2, Clock, RefreshCw, FileText, AlertTriangle, Phone, Ban } from "lucide-react";
 import { AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent, AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle } from "@/components/ui/alert-dialog";
 import { Alert, AlertTitle, AlertDescription } from "@/components/ui/alert";
-import { Link } from "wouter";
+import { Link, useSearch } from "wouter";
 import { useToast } from "@/hooks/use-toast";
 import { apiRequest, queryClient } from "@/lib/queryClient";
 import { formatSmartTimestamp, formatSite, formatRegion, toYaml } from "@/lib/utils";
@@ -18,6 +18,7 @@ import { formatTag, explainSystemReason, isSystemKey, type JobTag } from "@share
 import { accessHint } from "@/lib/access-text";
 import { JobEvents } from "@/components/job-events";
 import { BrowserAssistance } from "@/components/browser-assistance";
+import { evalJobsHref, readEvalJobsView } from "@/lib/job-list-view";
 
 const TAG_SOURCE_TEXT: Record<JobTag["source"], { label: string; title: string }> = {
   flow: { label: "flow", title: "Set on the eval flow" },
@@ -65,6 +66,7 @@ const STATUS_CONFIG: Record<string, { variant: "default" | "destructive" | "seco
 
 export default function ConsoleEvalJobDetail({ jobId }: { jobId: number }) {
   const { toast } = useToast();
+  const backToJobs = evalJobsHref({ ...readEvalJobsView(useSearch()), tab: "jobs" });
   const { data: auth } = useQuery<AuthStatus>({ queryKey: ["/api/auth/status"] });
   const { data, isLoading } = useQuery<JobDetailResponse>({
     queryKey: [`/api/eval-jobs/${jobId}/detail`],
@@ -134,9 +136,9 @@ export default function ConsoleEvalJobDetail({ jobId }: { jobId: number }) {
   if (!data) {
     return (
       <div className="space-y-4">
-        <Link href="/console/eval-jobs?tab=jobs">
-          <Button variant="ghost" size="sm" className="gap-2"><ArrowLeft className="h-4 w-4" /> Back to Jobs</Button>
-        </Link>
+        <Button asChild variant="ghost" size="sm" className="gap-2">
+          <Link href={backToJobs}><ArrowLeft className="h-4 w-4" /> Back to Jobs</Link>
+        </Button>
         <p className="text-muted-foreground">Job not found.</p>
       </div>
     );
@@ -169,9 +171,9 @@ export default function ConsoleEvalJobDetail({ jobId }: { jobId: number }) {
       {/* Header */}
       <div className="flex items-center justify-between gap-4">
         <div className="flex items-center gap-4">
-          <Link href="/console/eval-jobs?tab=jobs">
-            <Button variant="ghost" size="sm" className="gap-2"><ArrowLeft className="h-4 w-4" /> Back</Button>
-          </Link>
+          <Button asChild variant="ghost" size="sm" className="gap-2">
+            <Link href={backToJobs}><ArrowLeft className="h-4 w-4" /> Back to Jobs</Link>
+          </Button>
           <div>
             <h1 className="text-2xl font-bold flex items-center gap-3">
               Job #{job.id}

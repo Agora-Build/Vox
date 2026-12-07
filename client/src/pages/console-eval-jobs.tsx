@@ -11,14 +11,21 @@ import { AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent, 
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
-import { Switch } from "@/components/ui/switch";
+import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
+import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
+import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip";
 import { Pagination, PaginationContent, PaginationItem, PaginationLink, PaginationNext, PaginationPrevious, PaginationEllipsis } from "@/components/ui/pagination";
-import { ClipboardList, CheckCircle, XCircle, Loader2, Clock, CalendarClock, CalendarPlus, MousePointerClick, MoreHorizontal, Pause, Play, Pencil, Trash2, Zap, AlertTriangle, Phone, Ban } from "lucide-react";
-import { useState } from "react";
+import { ClipboardList, CheckCircle, XCircle, Loader2, Clock, CalendarClock, CalendarPlus, MousePointerClick, MoreHorizontal, Pause, Play, Pencil, Trash2, Zap, AlertTriangle, Phone, Ban, Info } from "lucide-react";
+import { useEffect, useMemo, useState } from "react";
 import { useToast } from "@/hooks/use-toast";
 import { useLocation, useSearch, Link } from "wouter";
 import { formatSmartTimestamp, formatSite, formatRegion } from "@/lib/utils";
-import { useRegionLocationOptions } from "@/hooks/use-regions";
+import { useRegionLocations, useRegionLocationOptions } from "@/hooks/use-regions";
+import {
+  DEFAULT_JOB_FILTERS, DEFAULT_SCHEDULE_FILTERS, JOB_STATUSES, JOB_TIME_RANGES, JOBS_PAGE_SIZE, SCHEDULE_STATUSES,
+  evalJobsHref, jobDetailHref, jobListRequestUrl, readEvalJobsView,
+  type EvalJobsView, type JobListView, type ScheduleFilters,
+} from "@/lib/job-list-view";
 import { format } from "date-fns";
 import type { EvalJob, EvalSchedule, EvalFlow as EvalFlowType } from "@shared/schema";
 
@@ -41,34 +48,27 @@ interface AuthStatus {
 
 type EnrichedEvalJob = EvalJob & { creatorName?: string | null; type?: "manual" | "scheduled"; responseRate?: number | null };
 
-const STATUSES = [
-  { value: "all", label: "All Statuses" },
-  { value: "pending", label: "Pending" },
-  { value: "running", label: "Running" },
-  { value: "completed", label: "Completed" },
-  { value: "failed", label: "Failed" },
-];
-
-const TIME_RANGES = [
-  { value: "24", label: "Last 24 hours" },
-  { value: "168", label: "Last 7 days" },
-  { value: "720", label: "Last 30 days" },
-];
-
-const PAGE_SIZE = 50;
-
-function buildJobsUrl(filters: { status: string; region: string; evalFlowId: string; hours: string; limit: number; offset: number; allVisible: boolean }) {
-  const params = new URLSearchParams();
-  // Default is jobs you started; "all visible" = every job you may view.
-  if (filters.allVisible) params.set("scope", "visible");
-  if (filters.status !== "all") params.set("status", filters.status);
-  if (filters.region !== "all") params.set("region", filters.region);
-  if (filters.evalFlowId !== "all") params.set("evalFlowId", filters.evalFlowId);
-  params.set("hours", filters.hours);
-  params.set("limit", String(filters.limit));
-  if (filters.offset > 0) params.set("offset", String(filters.offset));
-  const qs = params.toString();
-  return `/api/eval-jobs${qs ? `?${qs}` : ""}`;
+function FilterSelect({ label, value, options, onChange, testId, fallbackLabel, wide }: {
+  label: string;
+  value: string;
+  options: { value: string; label: string }[];
+  onChange: (value: string) => void;
+  testId: string;
+  fallbackLabel?: string;
+  wide?: boolean;
+}) {
+  const missingOption = !options.some((option) => option.value === value);
+  return (
+    <Select value={value} onValueChange={onChange}>
+      <SelectTrigger aria-label={label} className={wide ? "w-[200px] max-w-full" : "w-[160px] max-w-full"} data-testid={testId}>
+        <SelectValue />
+      </SelectTrigger>
+      <SelectContent>
+        {options.map((option) => <SelectItem key={option.value} value={option.value}>{option.label}</SelectItem>)}
+        {missingOption && <SelectItem value={value}>{fallbackLabel ?? value}</SelectItem>}
+      </SelectContent>
+    </Select>
+  );
 }
 
 const STATUS_CONFIG: Record<string, { variant: "default" | "destructive" | "secondary" | "outline"; icon: React.ElementType }> = {
@@ -80,17 +80,36 @@ const STATUS_CONFIG: Record<string, { variant: "default" | "destructive" | "seco
   cancelled: { variant: "secondary", icon: Ban },
 };
 
-function ScheduledJobsBlock() {
+function ScheduledJobsBlock({ filters, onFiltersChange }: {
+  filters: ScheduleFilters;
+  onFiltersChange: (filters: ScheduleFilters) => void;
+}) {
   const queryClient = useQueryClient();
   const { toast } = useToast();
   const { data: auth } = useQuery<AuthStatus>({ queryKey: ["/api/auth/status"] });
   const userId = auth?.user?.id;
   const isAdmin = auth?.user?.isAdmin ?? false;
 
-  const { data: schedules, isLoading } = useQuery<EnrichedSchedule[]>({
+  const { data: schedules, isLoading, isLoadingError } = useQuery<EnrichedSchedule[]>({
     queryKey: ["/api/eval-schedules"],
     refetchInterval: 30000,
   });
+  const { data: regionLocations } = useRegionLocations();
+  const scheduleFlows = new Map((schedules ?? []).map((s) => [String(s.evalFlowId), s.evalFlowName]));
+  const flowOptions = Array.from(scheduleFlows, ([value, label]) => ({ value, label }))
+    .sort((a, b) => a.label.localeCompare(b.label));
+  const regionOptions = Array.from(new Set((schedules ?? []).map((s) => s.region)), (value) => ({
+    value,
+    label: formatRegion(value, regionLocations),
+  })).sort((a, b) => a.label.localeCompare(b.label));
+  const hasActiveFilters = filters.evalFlowId !== "all" || filters.region !== "all" || filters.status !== "all";
+  const shownSchedules = (schedules ?? [])
+    .map((s) => ({ ...s, status: s.status ?? (s.isEnabled ? "active" : "paused") }))
+    .filter((s) =>
+      (filters.evalFlowId === "all" || String(s.evalFlowId) === filters.evalFlowId) &&
+      (filters.region === "all" || s.region === filters.region) &&
+      (filters.status === "all" || s.status === filters.status),
+    );
 
   const [editSchedule, setEditSchedule] = useState<EnrichedSchedule | null>(null);
   const [editName, setEditName] = useState("");
@@ -199,11 +218,26 @@ function ScheduledJobsBlock() {
   };
 
   return (
-    <>
+    <div className="space-y-4">
+      <div className="flex flex-wrap items-center gap-3">
+        <FilterSelect label="Eval Flow" value={filters.evalFlowId} wide testId="select-schedule-eval-flow"
+          options={[{ value: "all", label: "All Eval Flows" }, ...flowOptions]}
+          fallbackLabel={`Eval Flow #${filters.evalFlowId}`}
+          onChange={(evalFlowId) => onFiltersChange({ ...filters, evalFlowId })} />
+        <FilterSelect label="Region" value={filters.region} testId="select-schedule-region"
+          options={[{ value: "all", label: "All Regions" }, ...regionOptions]}
+          fallbackLabel={formatRegion(filters.region, regionLocations)}
+          onChange={(region) => onFiltersChange({ ...filters, region })} />
+        <FilterSelect label="Status" value={filters.status} options={SCHEDULE_STATUSES} testId="select-schedule-status"
+          onChange={(status) => onFiltersChange({ ...filters, status })} />
+        {hasActiveFilters && (
+          <Button variant="ghost" size="sm" onClick={() => onFiltersChange(DEFAULT_SCHEDULE_FILTERS)}>Clear filters</Button>
+        )}
+      </div>
       <Card>
         <CardHeader>
           <CardDescription>
-            {schedules ? `${schedules.length} schedule${schedules.length !== 1 ? "s" : ""}` : "Loading..."}
+            {schedules ? `${shownSchedules.length} schedule${shownSchedules.length !== 1 ? "s" : ""}` : isLoadingError ? "Schedules unavailable" : "Loading..."}
           </CardDescription>
         </CardHeader>
         <CardContent>
@@ -211,7 +245,9 @@ function ScheduledJobsBlock() {
             <div className="space-y-4">
               {[1, 2, 3].map((i) => <Skeleton key={i} className="h-12 w-full" />)}
             </div>
-          ) : schedules && schedules.length > 0 ? (
+          ) : isLoadingError ? (
+            <p role="alert" className="py-8 text-center text-muted-foreground">Could not load schedules.</p>
+          ) : shownSchedules.length > 0 ? (
             <Table>
               <TableHeader>
                 <TableRow>
@@ -229,13 +265,13 @@ function ScheduledJobsBlock() {
                 </TableRow>
               </TableHeader>
               <TableBody>
-                {schedules.map((s) => (
+                {shownSchedules.map((s) => (
                   <TableRow key={s.id}>
                     <TableCell className="font-medium">{s.name}</TableCell>
                     <TableCell>{s.evalFlowName}</TableCell>
                     <TableCell>
                       <div className="flex items-center gap-1">
-                        <Badge variant="outline">{formatRegion(s.region)}</Badge>
+                        <Badge variant="outline">{formatRegion(s.region, regionLocations)}</Badge>
                         <Badge variant="secondary" className="text-xs">{s.targetTier}</Badge>
                       </div>
                     </TableCell>
@@ -245,7 +281,7 @@ function ScheduledJobsBlock() {
                     <TableCell className="font-mono text-xs">{s.cronExpression ?? "-"}</TableCell>
                     <TableCell>
                       {(() => {
-                        const status = s.status ?? (s.isEnabled ? "active" : "paused");
+                        const status = s.status;
                         // active=blue (amber if expiring soon), paused=gray, inactive/expired=red
                         const cls = status === "inactive"
                           ? "bg-red-600 text-white hover:bg-red-600"
@@ -339,7 +375,7 @@ function ScheduledJobsBlock() {
             </Table>
           ) : (
             <div className="text-center py-8 text-muted-foreground">
-              No scheduled jobs yet. Create one from an eval set.
+              {hasActiveFilters ? "No schedules match the current filters." : "No scheduled jobs yet. Create one from an eval set."}
             </div>
           )}
         </CardContent>
@@ -425,35 +461,38 @@ function ScheduledJobsBlock() {
           })()}
         </AlertDialogContent>
       </AlertDialog>
-    </>
+    </div>
   );
 }
 
-function JobsTab() {
-  const { options: regionOptions } = useRegionLocationOptions();
-  const [statusFilter, setStatusFilter] = useState("all");
-  const [regionFilter, setRegionFilter] = useState("all");
-  const [evalFlowFilter, setEvalFlowFilter] = useState("all");
-  const [timeFilter, setTimeFilter] = useState("24");
-  const [allVisible, setAllVisible] = useState(false);
-  const [page, setPage] = useState(1);
+const JOB_SCOPE_HELP = "All visible jobs shows every eval job you have permission to view, including jobs on public Eval Flows and Eval Flows you can access in your organization. Vox admins can view all eval jobs.";
 
-  const offset = (page - 1) * PAGE_SIZE;
-  const url = buildJobsUrl({ status: statusFilter, region: regionFilter, evalFlowId: evalFlowFilter, hours: timeFilter, limit: PAGE_SIZE, offset, allVisible });
+function JobsTab({ view }: { view: EvalJobsView }) {
+  const [, navigate] = useLocation();
+  const { options: regionOptions, data: regionLocations } = useRegionLocationOptions();
+  const { status, region, evalFlowId, hours, scope, page } = view.jobs;
+  const offset = (page - 1) * JOBS_PAGE_SIZE;
+  const url = jobListRequestUrl(view.jobs);
 
-  const { data, isLoading } = useQuery<{ data: EnrichedEvalJob[]; total: number }>({
+  const { data, isLoading, isLoadingError } = useQuery<{ data: EnrichedEvalJob[]; total: number }>({
     queryKey: [url],
     queryFn: async () => {
       const res = await fetch(url, { credentials: "include" });
       if (!res.ok) throw new Error("Failed to fetch jobs");
       return res.json();
     },
-    refetchInterval: timeFilter === "24" ? 10000 : false,
+    refetchInterval: hours === "24" ? 10000 : false,
   });
 
   const jobs = data?.data;
   const total = data?.total ?? 0;
-  const totalPages = Math.ceil(total / PAGE_SIZE);
+  const totalPages = Math.max(1, Math.ceil(total / JOBS_PAGE_SIZE));
+
+  useEffect(() => {
+    if (data && page > totalPages) {
+      navigate(evalJobsHref({ ...view, jobs: { ...view.jobs, page: totalPages } }), { replace: true });
+    }
+  }, [data, page, totalPages, view, navigate]);
 
   // Only needed for the evalFlow filter dropdown. Provenance (evalFlow/provider/
   // eval-set names) is read from each job's immutable snapshot, so it stays correct
@@ -462,16 +501,13 @@ function JobsTab() {
     queryKey: ["/api/eval-flows?includePublic=true"],
   });
 
-  const hasActiveFilters = statusFilter !== "all" || regionFilter !== "all" || evalFlowFilter !== "all" || timeFilter !== "24";
-
-  const setTimeAndReset = (v: string) => { setTimeFilter(v); setPage(1); };
-  const setStatusAndReset = (v: string) => { setStatusFilter(v); setPage(1); };
-  const setRegionAndReset = (v: string) => { setRegionFilter(v); setPage(1); };
-  const setEvalFlowAndReset = (v: string) => { setEvalFlowFilter(v); setPage(1); };
-  const setAllVisibleAndReset = (v: boolean) => { setAllVisible(v); setPage(1); };
-
-  const rangeStart = total > 0 ? offset + 1 : 0;
-  const rangeEnd = Math.min(offset + PAGE_SIZE, total);
+  const hasActiveFilters = status !== "all" || region !== "all" || evalFlowId !== "all" || hours !== DEFAULT_JOB_FILTERS.hours;
+  const changeFilters = (filters: Partial<Omit<JobListView, "page">>) => {
+    navigate(evalJobsHref({ ...view, jobs: { ...view.jobs, ...filters, page: 1 } }), { replace: true });
+  };
+  const pageHref = (page: number) => evalJobsHref({ ...view, jobs: { ...view.jobs, page } });
+  const rangeStart = jobs?.length ? offset + 1 : 0;
+  const rangeEnd = Math.min(offset + JOBS_PAGE_SIZE, total);
 
   // Build page numbers to display: current +/- 2, with ellipsis
   const pageNumbers: (number | "ellipsis")[] = [];
@@ -490,72 +526,66 @@ function JobsTab() {
   return (
     <div className="space-y-4">
       <div className="flex flex-wrap items-center gap-3">
-        <Select value={timeFilter} onValueChange={setTimeAndReset}>
-          <SelectTrigger className="w-[160px]" data-testid="select-filter-time">
-            <SelectValue />
-          </SelectTrigger>
-          <SelectContent>
-            {TIME_RANGES.map((t) => (
-              <SelectItem key={t.value} value={t.value}>{t.label}</SelectItem>
-            ))}
-          </SelectContent>
-        </Select>
-
-        <Select value={statusFilter} onValueChange={setStatusAndReset}>
-          <SelectTrigger className="w-[160px]" data-testid="select-filter-status">
-            <SelectValue />
-          </SelectTrigger>
-          <SelectContent>
-            {STATUSES.map((s) => (
-              <SelectItem key={s.value} value={s.value}>{s.label}</SelectItem>
-            ))}
-          </SelectContent>
-        </Select>
-
-        <Select value={regionFilter} onValueChange={setRegionAndReset}>
-          <SelectTrigger className="w-[160px]" data-testid="select-filter-region">
-            <SelectValue />
-          </SelectTrigger>
-          <SelectContent>
-            <SelectItem value="all">All Regions</SelectItem>
-            {regionOptions.map((r) => (
-              <SelectItem key={r.value} value={r.value}>{r.label}</SelectItem>
-            ))}
-          </SelectContent>
-        </Select>
-
-        <Select value={evalFlowFilter} onValueChange={setEvalFlowAndReset}>
-          <SelectTrigger className="w-[200px]" data-testid="select-filter-eval-flow">
-            <SelectValue placeholder="All Eval Flows" />
-          </SelectTrigger>
-          <SelectContent>
-            <SelectItem value="all">All Eval Flows</SelectItem>
-            {evalFlows?.map((w) => (
-              <SelectItem key={w.id} value={String(w.id)}>{w.name}</SelectItem>
-            ))}
-          </SelectContent>
-        </Select>
+        <FilterSelect label="Time range" value={hours} options={JOB_TIME_RANGES} testId="select-filter-time"
+          onChange={(hours) => changeFilters({ hours })} />
+        <FilterSelect label="Status" value={status} options={JOB_STATUSES} testId="select-filter-status"
+          onChange={(status) => changeFilters({ status })} />
+        <FilterSelect label="Region" value={region} testId="select-filter-region"
+          options={[{ value: "all", label: "All Regions" }, ...regionOptions]}
+          fallbackLabel={formatRegion(region, regionLocations)}
+          onChange={(region) => changeFilters({ region })} />
+        <FilterSelect label="Eval Flow" value={evalFlowId} wide testId="select-filter-eval-flow"
+          options={[{ value: "all", label: "All Eval Flows" }, ...(evalFlows ?? []).map((flow) => ({ value: String(flow.id), label: flow.name }))]}
+          fallbackLabel={`Eval Flow #${evalFlowId}`}
+          onChange={(evalFlowId) => changeFilters({ evalFlowId })} />
 
         {hasActiveFilters && (
           <Button
             variant="ghost"
             size="sm"
-            onClick={() => { setStatusFilter("all"); setRegionFilter("all"); setEvalFlowFilter("all"); setTimeFilter("24"); setPage(1); }}
+            onClick={() => changeFilters(DEFAULT_JOB_FILTERS)}
           >
             Clear filters
           </Button>
         )}
 
-        <div className="ml-auto flex items-center gap-2">
-          <Switch
-            id="jobs-all-visible"
-            checked={allVisible}
-            onCheckedChange={setAllVisibleAndReset}
-            data-testid="switch-all-visible"
-          />
-          <Label htmlFor="jobs-all-visible" className="text-sm cursor-pointer">
-            All visible
-          </Label>
+        <div className="flex flex-wrap items-center gap-2 sm:ml-auto">
+          <span id="job-scope-label" className="text-sm text-muted-foreground">Job scope</span>
+          <ToggleGroup
+            type="single"
+            role="radiogroup"
+            aria-labelledby="job-scope-label"
+            value={scope}
+            onValueChange={(value) => {
+              if (value === "mine" || value === "visible") changeFilters({ scope: value });
+            }}
+            size="sm"
+            className="gap-0 rounded-md border bg-muted/50 p-0.5"
+          >
+            <ToggleGroupItem value="mine" className="px-2.5 data-[state=on]:bg-background data-[state=on]:text-foreground data-[state=on]:shadow-sm">
+              Jobs I started
+            </ToggleGroupItem>
+            <ToggleGroupItem value="visible" className="px-2.5 data-[state=on]:bg-background data-[state=on]:text-foreground data-[state=on]:shadow-sm">
+              All visible jobs
+            </ToggleGroupItem>
+          </ToggleGroup>
+          <Popover>
+            <TooltipProvider>
+              <Tooltip>
+                <TooltipTrigger asChild>
+                  <PopoverTrigger asChild>
+                    <Button type="button" variant="ghost" size="icon" className="h-8 w-8 text-muted-foreground" aria-label="About All visible jobs">
+                      <Info className="h-4 w-4" />
+                    </Button>
+                  </PopoverTrigger>
+                </TooltipTrigger>
+                <TooltipContent className="max-w-64">{JOB_SCOPE_HELP}</TooltipContent>
+              </Tooltip>
+            </TooltipProvider>
+            <PopoverContent aria-label="About All visible jobs" align="end" className="text-sm">
+              {JOB_SCOPE_HELP}
+            </PopoverContent>
+          </Popover>
         </div>
       </div>
 
@@ -563,13 +593,13 @@ function JobsTab() {
         <CardHeader>
           <CardDescription>
             {data
-              ? total > PAGE_SIZE
+              ? total > JOBS_PAGE_SIZE && jobs?.length
                 ? `${rangeStart}-${rangeEnd} of ${total} jobs`
                 : `${total} job${total !== 1 ? "s" : ""}`
-              : "Loading..."}
+              : isLoadingError ? "Jobs unavailable" : "Loading..."}
             {" \u00b7 "}
-            {TIME_RANGES.find((t) => t.value === timeFilter)?.label?.toLowerCase() ?? ""}
-            {timeFilter === "24" ? " \u00b7 auto-refreshes every 10s" : ""}
+            {JOB_TIME_RANGES.find((range) => range.value === hours)?.label.toLowerCase()}
+            {hours === "24" ? " \u00b7 auto-refreshes every 10s" : ""}
           </CardDescription>
         </CardHeader>
         <CardContent>
@@ -579,6 +609,8 @@ function JobsTab() {
                 <Skeleton key={i} className="h-12 w-full" />
               ))}
             </div>
+          ) : isLoadingError ? (
+            <p role="alert" className="py-8 text-center text-muted-foreground">Could not load jobs. Check the filters and try again.</p>
           ) : jobs && jobs.length > 0 ? (
             <>
               <Table>
@@ -605,7 +637,7 @@ function JobsTab() {
                       <TableRow key={job.id} data-testid={`row-job-${job.id}`}>
                         <TableCell className="font-mono">
                           <div className="flex items-center gap-1">
-                            <Link href={`/console/eval-jobs/${job.id}`}>
+                            <Link href={jobDetailHref(job.id, view)}>
                               <span className="text-primary hover:underline cursor-pointer">#{job.id}</span>
                             </Link>
                             {job.transport === "phone" && (
@@ -701,10 +733,11 @@ function JobsTab() {
                   <Pagination>
                     <PaginationContent>
                       <PaginationItem>
-                        <PaginationPrevious
-                          onClick={() => setPage((p) => Math.max(1, p - 1))}
-                          className={page <= 1 ? "pointer-events-none opacity-50" : "cursor-pointer"}
-                        />
+                        {page <= 1 ? (
+                          <PaginationPrevious aria-disabled className="opacity-50" />
+                        ) : (
+                          <Link asChild href={pageHref(page - 1)}><PaginationPrevious /></Link>
+                        )}
                       </PaginationItem>
                       {pageNumbers.map((p, i) =>
                         p === "ellipsis" ? (
@@ -713,21 +746,18 @@ function JobsTab() {
                           </PaginationItem>
                         ) : (
                           <PaginationItem key={p}>
-                            <PaginationLink
-                              isActive={p === page}
-                              onClick={() => setPage(p)}
-                              className="cursor-pointer"
-                            >
-                              {p}
-                            </PaginationLink>
+                            <Link asChild href={pageHref(p)}>
+                              <PaginationLink isActive={p === page}>{p}</PaginationLink>
+                            </Link>
                           </PaginationItem>
                         )
                       )}
                       <PaginationItem>
-                        <PaginationNext
-                          onClick={() => setPage((p) => Math.min(totalPages, p + 1))}
-                          className={page >= totalPages ? "pointer-events-none opacity-50" : "cursor-pointer"}
-                        />
+                        {page >= totalPages ? (
+                          <PaginationNext aria-disabled className="opacity-50" />
+                        ) : (
+                          <Link asChild href={pageHref(page + 1)}><PaginationNext /></Link>
+                        )}
                       </PaginationItem>
                     </PaginationContent>
                   </Pagination>
@@ -747,17 +777,10 @@ function JobsTab() {
   );
 }
 
-const VALID_TABS = ["schedules", "jobs"];
-
 export default function ConsoleEvalJobs() {
-  const [, setLocation] = useLocation();
+  const [, navigate] = useLocation();
   const search = useSearch();
-  const tabParam = new URLSearchParams(search).get("tab");
-  const activeTab = tabParam && VALID_TABS.includes(tabParam) ? tabParam : "schedules";
-
-  const setTab = (tab: string) => {
-    setLocation(`/console/eval-jobs?tab=${tab}`);
-  };
+  const view = useMemo(() => readEvalJobsView(search), [search]);
 
   return (
     <div className="space-y-6">
@@ -766,7 +789,7 @@ export default function ConsoleEvalJobs() {
         <p className="text-muted-foreground">Manage schedules and monitor job execution</p>
       </div>
 
-      <Tabs value={activeTab} onValueChange={setTab}>
+      <Tabs value={view.tab} onValueChange={(tab) => navigate(evalJobsHref({ ...view, tab: tab === "jobs" ? "jobs" : "schedules" }))}>
         <TabsList>
           <TabsTrigger value="schedules">
             <CalendarClock className="h-4 w-4 mr-2" />
@@ -779,11 +802,12 @@ export default function ConsoleEvalJobs() {
         </TabsList>
 
         <TabsContent value="schedules" className="mt-4">
-          <ScheduledJobsBlock />
+          <ScheduledJobsBlock filters={view.schedules}
+            onFiltersChange={(schedules) => navigate(evalJobsHref({ ...view, schedules }), { replace: true })} />
         </TabsContent>
 
         <TabsContent value="jobs" className="mt-4">
-          <JobsTab />
+          <JobsTab view={view} />
         </TabsContent>
       </Tabs>
     </div>
