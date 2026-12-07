@@ -980,9 +980,9 @@ describe("staged replacement and rollback", () => {
     expect(r.tempEntries).toEqual([]);
   });
 
-  it.each(["TERM", "INT"])("restores the old container after interruption by %s", (signal) => {
+  it.each([["TERM", 143], ["INT", 130], ["HUP", 129]])("restores the old container after interruption by %s", (signal, expectedStatus) => {
     const r = upgrade({ RUNNING_ID: "abc", RUN_SIGNAL: signal });
-    expect(r.status).toBe(signal === "TERM" ? 143 : 130);
+    expect(r.status).toBe(expectedStatus);
     expect(r.argvCalls).toContainEqual(["rm", "-f", CONTAINER_NEW]);
     expect(r.argvCalls).toContainEqual(["start", "abc"]);
     expect(r.tempEntries).toEqual([]);

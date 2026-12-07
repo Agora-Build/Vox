@@ -47,6 +47,39 @@ usage() {
     echo "  Agent maintenance: VOX_INSTANCE_DISABLED=true skips agent and runner operations, even with --force."
 }
 
+show_help() {
+    usage
+    cat <<'RECOVERY'
+
+Manual container rollback
+  Use the previous container name and restart policy printed during the upgrade.
+  This example uses a REST broker. For Core, verify that the previous image
+  supports the current database and plugin migration versions before running it.
+    service=vox-rest-broker
+    previous=vox-rest-broker-previous-REPLACE_ME
+    docker stop "$service" &&
+      docker rename "$service" "$service-replaced-$(date -u +%Y%m%dT%H%M%SZ)" &&
+      docker rename "$previous" "$service" &&
+      docker update --restart unless-stopped "$service" &&
+      docker start "$service"
+  If the service name is already free, start at the previous-container rename.
+  Substitute the printed restart policy and start only a previously running service.
+
+Manual PostgreSQL restore
+  The manager preserves the live database and backup. Restoring the archive
+  recovers the snapshot taken before cutover. Account for writes since then.
+  Use an empty recovery database and the retained archive path. For example
+    docker exec vox-db createdb -U postgres -O vox vox_restore &&
+      ./vox-postgres.sh restore vox-db vox_restore vox ./vox-backups/vox-core.REPLACE_ME/vox.dump &&
+      docker exec vox-db psql -X -U vox -d vox_restore -c 'SELECT version FROM _schema_version;'
+  In a separate mode-0600 Core env file, point DATABASE_URL at the recovery
+  database and set VOX_CORE_VERSION to the previous compatible image tag or
+  digest. After checking the restored data and release compatibility, run
+    ./vox-manager.sh vox --env vox-core-recovery.env
+RECOVERY
+    print_manual_download_instructions
+}
+
 print_env_sample() {
     printf '%s\n' \
         'Sample .env (placeholders only; no file is created):' \
@@ -122,15 +155,15 @@ replace_service() (
     local prepare="$6" rollback_allowed="$7"
     shift 7
     local replacement_dir candidate_id="" old_name="" old_policy="" old_state="" backup_name=""
-    local stopped_old="" start_attempted="" completed="" deadline state current_name active_id
+    local stopped_old="" start_attempted="" completed="" keep_candidate="" deadline state current_name active_id
     local db_env="" db_state="" backup_dir="" backup_archive=""
     replacement_dir=$(umask 077; mktemp -d "${TMPDIR:-/tmp}/vox-manager-replacement.XXXXXX") || return 1
     local cidfile="$replacement_dir/container.cid"
 
     recover_replacement() {
         local candidate_removed=1
-        trap - EXIT INT TERM
-        if [[ -z "$completed" ]]; then
+        trap - EXIT HUP INT TERM
+        if [[ -z "$completed$keep_candidate" ]]; then
             if [[ -z "$candidate_id" && -s "$cidfile" ]]; then candidate_id=$(< "$cidfile"); fi
             if [[ "$candidate_id" =~ ^[a-f0-9]{64}$ ]]; then
                 if ! docker rm -f "$candidate_id" >/dev/null; then
@@ -167,6 +200,7 @@ replace_service() (
         rmdir -- "$replacement_dir"
     }
     trap recover_replacement EXIT
+    trap 'exit 129' HUP
     trap 'exit 130' INT
     trap 'exit 143' TERM
 
@@ -233,6 +267,19 @@ replace_service() (
         esac
         sleep 1
     done
+    if [[ "$readiness" = core_ready ]]; then
+        state=$(docker inspect --format '{{.State.Status}}' "$candidate_id") || state=unknown
+        case "$state" in
+            running|restarting|unknown)
+                keep_candidate=1
+                printf 'Core readiness timed out. Candidate retained because database migrations may still be running.\n' >&2
+                printf 'Follow progress with docker logs -f %s-candidate.\n' "$replacement_name" >&2
+                printf 'After /api/health succeeds, run docker rename %s-candidate %s && docker update --restart unless-stopped %s.\n' \
+                    "$replacement_name" "$replacement_name" "$replacement_name" >&2
+                [[ -z "$backup_name" ]] || printf 'Previous container: %s. PostgreSQL backup: %s\n' "$backup_name" "$backup_archive" >&2
+                return 1 ;;
+        esac
+    fi
     printf 'Error: %s did not pass its health check within %ss.\n' "$replacement_name" "$wait_seconds" >&2
     return 1
 )
@@ -255,6 +302,7 @@ core_db_probe() {
         --entrypoint node "$pinned_service_image" - "$1" <<'JS'
 const { Client } = require("pg");
 const { createHash } = require("node:crypto");
+const identitySql = "SELECT md5(json_build_array(current_database(), oid, inet_server_addr(), inet_server_port(), extract(epoch FROM pg_postmaster_start_time()))::text) AS identity FROM pg_database WHERE datname = current_database()";
 async function probe() {
   const database = new URL(process.env.DATABASE_URL);
   const client = new Client({ connectionString: database.href, connectionTimeoutMillis: 5000, query_timeout: 5000 });
@@ -268,19 +316,28 @@ async function probe() {
     `);
     const core = meta.core ? (await client.query("SELECT version FROM public._schema_version ORDER BY version")).rows : null;
     const plugins = meta.plugins ? (await client.query("SELECT plugin_id, version, checksum FROM public._plugin_schema_versions ORDER BY plugin_id, version")).rows : null;
-    const state = createHash("sha256").update(JSON.stringify([core, plugins])).digest("hex");
+    const { rows: [{ identity }] } = await client.query(identitySql);
+    const state = createHash("sha256").update(JSON.stringify([identity, core, plugins])).digest("hex");
     if (process.argv[2] === "state") {
       console.log(state);
       return;
     }
-    const password = database.searchParams.get("password") ?? decodeURIComponent(database.password);
+    const password = client.password ?? "";
+    database.username = encodeURIComponent(client.user);
+    database.pathname = "/" + encodeURIComponent(client.database);
     database.password = "";
-    database.searchParams.delete("password");
-    database.searchParams.delete("uselibpqcompat");
+    // libpq recognizes routing options that node-postgres ignores.
+    for (const key of ["user", "password", "database", "dbname", "hostaddr", "service", "target_session_attrs", "uselibpqcompat"]) {
+      database.searchParams.delete(key);
+    }
+    database.searchParams.set("host", client.host);
+    database.searchParams.set("port", String(client.port));
     if (/[\r\n\0]/.test(password) || database.searchParams.has("sslpassword")) throw new Error();
     console.log(Math.floor(meta.version / 10000));
     console.log(state);
     console.log("VOX_BACKUP_DATABASE=" + database.href);
+    console.log("VOX_BACKUP_IDENTITY=" + identity);
+    console.log("VOX_BACKUP_IDENTITY_SQL=" + identitySql);
     console.log("PGCONNECT_TIMEOUT=5");
     console.log("PGPASSWORD=" + password);
   } finally {
@@ -317,7 +374,14 @@ prepare_core_backup() {
     backup_dir=$(umask 077; mktemp -d "$backup_root/vox-core.XXXXXX") || return 1
     printf 'Backing up PostgreSQL while Core is still available...\n'
     if ! (umask 077; docker run --rm --pull=never --network "$network" --env-file "$profile" \
-            --entrypoint sh "$postgres_image" -ec 'exec pg_dump --no-password --lock-wait-timeout=5000 --format=custom --dbname="$VOX_BACKUP_DATABASE"' \
+            --entrypoint sh "$postgres_image" -ec '
+                identity=$(psql -XAt --no-password --set=ON_ERROR_STOP=1 --dbname="$VOX_BACKUP_DATABASE" --command="$VOX_BACKUP_IDENTITY_SQL")
+                if [ "$identity" != "$VOX_BACKUP_IDENTITY" ]; then
+                    echo "PostgreSQL backup connection does not match the Core database." >&2
+                    exit 1
+                fi
+                exec pg_dump --no-password --lock-wait-timeout=5000 --format=custom --dbname="$VOX_BACKUP_DATABASE"
+            ' \
             > "$backup_dir/.vox.dump.partial") ||
         ! docker run --rm -i --pull=never --network none --entrypoint pg_restore "$postgres_image" \
             --exit-on-error --file=/dev/null < "$backup_dir/.vox.dump.partial" ||
@@ -605,8 +669,7 @@ manager_command=vox_agent
 broker_type=""
 case "${1:-}" in
     -h|--help|help)
-        usage
-        print_manual_download_instructions
+        show_help
         exit 0
         ;;
     self)
@@ -627,7 +690,7 @@ case "${1:-}" in
         shift
         case "${1:-}" in
             auth-session|rest) broker_type="$1"; shift ;;
-            -h|--help) usage; print_manual_download_instructions; exit 0 ;;
+            -h|--help) show_help; exit 0 ;;
             *) echo "Error: select broker auth-session or broker rest." >&2; usage >&2; exit 2 ;;
         esac
         ;;
@@ -688,7 +751,7 @@ while [ "$#" -gt 0 ]; do
                 usage >&2; exit 2
             fi
             ;;
-        -h|--help) usage; print_manual_download_instructions; exit 0 ;;
+        -h|--help) show_help; exit 0 ;;
         -*) echo "Error: unknown option: $1" >&2; usage >&2; exit 2 ;;
         *)
             if [ -n "$manager_env_file" ] || [ -z "$1" ]; then
@@ -1244,6 +1307,7 @@ cleanup_container_env() {
     fi
 }
 trap cleanup_container_env EXIT
+trap 'exit 129' HUP
 trap 'exit 130' INT
 trap 'exit 143' TERM
 if ! manager_env_dir=$(umask 077; mktemp -d "${TMPDIR:-/tmp}/vox-manager-env.XXXXXX"); then
@@ -1527,7 +1591,7 @@ for name in "${!images[@]}"; do
         echo "Started $name ($image -> $selected_image_id)"
     else
         replacement_status=$?
-        case "$replacement_status" in 130|143) exit "$replacement_status" ;; esac
+        case "$replacement_status" in 129|130|143) exit "$replacement_status" ;; esac
         manager_failed=1
         echo "-----------------------------------"
         continue

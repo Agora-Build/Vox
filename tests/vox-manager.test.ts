@@ -156,7 +156,9 @@ case "$1 \${2:-}" in
         else echo '${"a".repeat(64)}'; fi ;;
       --file=/dev/null) cat > /dev/null; [ -z "\${VM_VERIFY_FAIL:-}" ] ;;
       *'/api/health') [ -z "\${VM_CORE_UNREACHABLE:-}" ] ;;
-      *) if [ -z "\${VM_DUMP_FAIL:-}" ]; then printf fake-custom-archive; else exit 98; fi ;;
+      *)
+        [[ "$*" = *VOX_BACKUP_IDENTITY* ]] || exit 97
+        if [ -z "\${VM_DUMP_FAIL:-}\${VM_DATABASE_MISMATCH:-}" ]; then printf fake-custom-archive; else exit 98; fi ;;
     esac ;;
   *)
     case "$1" in pull|stop|rename|rm) exit 0 ;; *) exit 99 ;; esac ;;
@@ -268,12 +270,25 @@ describe("Core deployment and env preflight", () => {
     expect(result.calls + result.out).not.toContain("fixture-password");
   });
 
-  it.each(["VM_CREATE_FAIL", "VM_DUMP_FAIL", "VM_VERIFY_FAIL"])("keeps Core running when preflight fails with %s", (failure) => {
+  it.each(["VM_CREATE_FAIL", "VM_DUMP_FAIL", "VM_VERIFY_FAIL", "VM_DATABASE_MISMATCH"])("keeps Core running when preflight fails with %s", (failure) => {
     mockDeployment("vox-core");
     writeCoreEnv();
     const result = run(["vox"], { env: { VM_EXISTS: "1", [failure]: "1" } });
     expect(result.status).toBe(1);
     expect(result.calls).not.toContain("docker stop");
+  });
+
+  it("leaves a running Core candidate to finish migrations after readiness times out", () => {
+    mockDeployment("vox-core");
+    writeCoreEnv();
+    const timeoutScript = path.join(dir, "immediate-timeout.sh");
+    fs.writeFileSync(timeoutScript, ORIGINAL.replace("core_ready 300 prepare_core_backup", "core_ready 0 prepare_core_backup"));
+    const result = run(["vox"], { script: timeoutScript, env: { VM_EXISTS: "1" } });
+    expect(result.status).toBe(1);
+    expect(result.out).toContain("Candidate retained because database migrations may still be running");
+    expect(result.calls).not.toContain(`docker rm -f ${NEW_SERVICE_ID}`);
+    expect(result.calls).not.toContain(`docker start ${PREVIOUS_SERVICE_ID}`);
+    expect(result.out).toContain("PostgreSQL backup:");
   });
 
   it.each([false, true])("handles a startup failure based on the migration state (changed: %s)", (changed) => {
@@ -514,6 +529,10 @@ describe("management command dispatch", () => {
     expect(result.out).toContain("self");
     expect(result.out).toContain("vox check-env");
     expect(result.out.match(/Manual download/g)).toHaveLength(1);
+    expect(result.out).toContain("Manual container rollback");
+    expect(result.out).toContain("Manual PostgreSQL restore");
+    expect(result.out).toContain("vox-postgres.sh restore vox-db vox_restore");
+    expect(result.out).toContain("vox --env vox-core-recovery.env");
     expect(result.out).toContain("curl -fsSL --proto '=https' --proto-redir '=https'");
     expect(result.out).toContain("-o vox-manager.sh");
     expect(result.out).toContain(DOWNLOAD_URL);

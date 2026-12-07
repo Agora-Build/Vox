@@ -1003,8 +1003,9 @@ from their Docker network. Core and brokers keep their service DNS names during
 startup on a shared Docker network. The manager starts one instance at a time
 and confirms application readiness before promoting the candidate.
 
-Core creates a verified PostgreSQL custom archive while the old container is
-still available. Set `VOX_CORE_BACKUP_DIR` in `vox-core.env` to change the
+Core confirms the backup client reached the same database as Core and creates
+a verified PostgreSQL custom archive while the old container is still
+available. Set `VOX_CORE_BACKUP_DIR` in `vox-core.env` to change the
 default `./vox-backups` directory. Each archive has its own private directory.
 The Docker host needs disk space for the archive and access to the official
 PostgreSQL client image for the database's major version. An online backup is a
@@ -1033,6 +1034,11 @@ If needed, restore the archive into an empty database with
 [`vox-postgres.sh restore`](#move-vox-postgresql-between-docker-hosts) and start the
 previous image with the corresponding `DATABASE_URL`. Keep older containers
 and archives until deployment verification is complete.
+
+If Core reaches the readiness timeout while its container is still running,
+the manager leaves the candidate running so migrations can finish. Follow
+`docker logs -f vox-core-candidate`. Once `/api/health` responds successfully,
+rename it to `vox-core` and apply `docker update --restart unless-stopped vox-core`.
 
 ### Railway
 
