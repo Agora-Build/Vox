@@ -126,6 +126,9 @@ export function createRestBrokerServer(getSecret: () => string | undefined, fetc
     // Unauthenticated liveness for the deploy healthcheck (parity with the
     // auth-session broker's GET /health — Coolify gates rollout on it).
     if (req.method === "GET" && req.url === "/health") return respond(200, { status: "ok" });
+    if (req.method === "GET" && req.url === "/ready") {
+      return getSecret() ? respond(200, { status: "ready" }) : respond(503, { status: "registering" });
+    }
     if (req.method !== "POST" || req.url !== "/execute") return respond(404, { error: "not found" });
     const secret = getSecret();
     const auth = req.headers.authorization || "";

@@ -783,18 +783,15 @@ still apply. No old images are pruned. This is an explicit image rollback, not a
 Core database downgrade; check old image compatibility with the current server
 and host services first.
 
-Replacement stops and retains the old container by ID, temporarily renaming it
-only when needed to free the stable service name. Removal is deferred until
-`docker run` succeeds and the new container's Docker state is `running` (not an
-application-health/readiness guarantee). A failed start removes only the candidate
-ID from this run's private Docker `--cidfile`, never an unverified container by
-name. The old name is restored where possible, and the manager prints
-`docker start <old-container-id>` for manual recovery with the old image and
-configuration. It does not automatically restart the old container. The other
-configured service is still processed, and any replacement failure makes the
-overall command exit nonzero. EXIT/INT/TERM preserve pending old containers and
-clean private files; SIGKILL or power loss cannot run cleanup. If Docker reports
-cleanup or name-restoration errors, inspect those before running recovery.
+The manager prepares the replacement before stopping the existing agent or
+runner. It waits for the replacement's health endpoint before promoting it and
+keeps the previous container stopped with restarts disabled. On failure, it
+removes the candidate by its ID from this invocation's private Docker
+`--cidfile` and restores the previous container, including its original running
+or stopped state. The other configured service is still processed. A
+replacement failure makes the overall command exit nonzero. EXIT, INT, and
+TERM trigger cleanup. After SIGKILL or power loss, inspect any remaining
+candidate and previous containers before retrying.
 
 Service-local restart, restart-policy update, or DialF exchange-directory failures
 also report an error, continue to the other configured service, and make the
@@ -937,12 +934,9 @@ in `DATABASE_URL`.
 
 Core listens on `127.0.0.1:5000` on the host. An explicit `PORT` sets both sides
 of the port mapping. The command waits up to five minutes for `/api/health`,
-enables Docker's `unless-stopped` restart policy, and prints the local URL. It
-requires a free `vox-core` container name. After a startup failure, inspect
-`docker logs --tail 100 vox-core`. Once you fix the cause, remove the failed
-container with `docker rm vox-core` and retry. For a readiness timeout, follow
-migration progress with `docker logs -f vox-core`. If Core becomes healthy after
-the timeout, set its restart policy with `docker update --restart unless-stopped vox-core`.
+enables Docker's `unless-stopped` restart policy, and prints the local URL.
+During startup, follow migration progress with `docker logs -f vox-core-candidate`.
+[Upgrade Vox with Vox Manager](#upgrade-vox-with-vox-manager)
 
 After a successful start, verify `/api/plugins` and the configured sign-in
 providers before switching the tunnel to the new host.
@@ -971,13 +965,12 @@ If Core uses a custom port, set `VOX_CORE_URL` in both files. Set `BROKER_PORT`
 to change a broker's listening and default advertised port. Set
 `VOX_BROKER_VERSION` to pin that broker's official image by tag or digest.
 
-The manager checks that the broker's HTTP server is listening and briefly
-observes the process before enabling automatic restarts. In **Console >
+The manager checks that the broker has registered before enabling automatic
+restarts. With older broker images, it checks the HTTP listener and briefly
+observes the process. In **Console >
 Brokers**, verify that both brokers are online and **From Core** shows them as
 reachable. For a move, stop the old broker before starting a new one with the
 same registration token so that a single instance owns its lease.
-For a failed startup, inspect the broker's logs, stop the container if it is
-still running, and remove it before retrying.
 
 ### Upgrade Vox with Vox Manager
 
@@ -997,53 +990,55 @@ tag or `sha256:` manifest digest and defaults to `latest`. Pin the versions for
 the release you intend to run. The two broker files select their images
 independently.
 
-Review the release's database and protocol requirements before replacing any
-component. For example, the [schema 72 rollout](#account-sessions-and-browser-assistance-schema-72)
-upgrades the auth-session broker before Core and the eval agents after Core.
-Take a PostgreSQL backup before a Core upgrade that can apply migrations. Pull
-the selected Core and broker images before stopping the existing containers.
-Drain the jobs and broker requests that use the components being replaced.
+Run the manager command in the table for each service you want to upgrade. Follow
+the release's component order. For example, the
+[schema 72 rollout](#account-sessions-and-browser-assistance-schema-72) upgrades
+the auth-session broker before Core and the eval agents after Core. Let active
+Core and broker requests finish before cutover. The agent command waits for idle
+by default.
 
-`vox_agent` handles container replacement and waits for idle agents. Run it on
-each relevant host. Core and broker commands require a free container name.
-Stop and rename each existing container, then run the manager command for its
-replacement. Use free backup names and retain the stopped containers until you
-verify the new deployment. Run each block separately in the release's rollout
-order.
+Each command pulls and verifies its image, then creates a stopped candidate
+before interrupting the old container. Brokers also check Core connectivity
+from their Docker network. Core and brokers keep their service DNS names during
+startup on a shared Docker network. The manager starts one instance at a time
+and confirms application readiness before promoting the candidate.
 
-```bash
-./vox-manager.sh vox check-env &&
-  docker stop vox-core &&
-  docker rename vox-core vox-core-previous &&
-  ./vox-manager.sh vox
-```
+Core confirms the backup client reached the same database as Core and creates
+a verified PostgreSQL custom archive while the old container is still
+available. Set `VOX_CORE_BACKUP_DIR` in `vox-core.env` to change the
+default `./vox-backups` directory. Each archive has its own private directory.
+The Docker host needs disk space for the archive and access to the official
+PostgreSQL client image for the database's major version. An online backup is a
+snapshot as of the dump. Writes after that snapshot need separate recovery if
+you restore it.
 
-```bash
-docker stop vox-auth-session-broker &&
-  docker rename vox-auth-session-broker vox-auth-session-broker-previous &&
-  ./vox-manager.sh broker auth-session
-```
+The manager prints the retained container's name and previous restart policy.
+Retained containers are stopped with restarts disabled. On startup failure, the
+manager removes the candidate and restores the previous container's name,
+restart policy, and running or stopped state. For Core, this automatic restart
+requires the same Core and plugin migration state as before cutover. If the state
+has changed or cannot be verified, the manager prints the retained container
+and backup locations so the operator can recover a compatible database.
 
-```bash
-docker stop vox-rest-broker &&
-  docker rename vox-rest-broker vox-rest-broker-previous &&
-  ./vox-manager.sh broker rest
-```
+Check Core's `/api/health` and `/api/plugins`. Verify that agents and runners
+reconnect. For each broker, use **Console > Brokers** to confirm registration
+and **From Core** reachability. If a broker on the same host fails with a 502,
+check that it uses `VOX_CORE_URL=http://vox-core:5000` on `vox-private`. A 401
+calls for checking the token against the active Core database.
 
-Check Core's `/api/health` and `/api/plugins`. Verify that the agents and
-runners reconnect after their upgrade. For each broker, use **Console > Brokers**
-to confirm registration and **From Core** reachability. If a broker
-exits with `register failed: 502` on a shared Core host, check that it uses
-`VOX_CORE_URL=http://vox-core:5000` on `vox-private`. For a `401`, verify its
-registration token against the active Core database.
+For a manual container rollback after a successful upgrade, stop and rename
+the replacement, rename the retained container to the service's name, then
+restore its restart policy and start it. For Core, first verify that the
+database schema and plugin migrations are compatible with the previous image.
+If needed, restore the archive into an empty database with
+[`vox-postgres.sh restore`](#move-vox-postgresql-between-docker-hosts) and start the
+previous image with the corresponding `DATABASE_URL`. Keep older containers
+and archives until deployment verification is complete.
 
-For a container rollback, stop and rename the replacement, then restore the
-previous container's service name and start it. Core applies database migrations
-on startup. Compare `SELECT version FROM _schema_version` with the previous
-release's supported schema before restarting the old image. If it needs the
-pre-upgrade database, restore that backup
-into an empty database and recreate Core with the corresponding `DATABASE_URL`.
-Account for writes accepted since the backup before reverting the database.
+If Core reaches the readiness timeout while its container is still running,
+the manager leaves the candidate running so migrations can finish. Follow
+`docker logs -f vox-core-candidate`. Once `/api/health` responds successfully,
+rename it to `vox-core` and apply `docker update --restart unless-stopped vox-core`.
 
 ### Railway
 

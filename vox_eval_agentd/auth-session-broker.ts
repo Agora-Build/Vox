@@ -456,6 +456,9 @@ export function createBrokerServer(deps: { mint: MintFn; getSecret: () => string
     };
     try {
       if (req.method === 'GET' && req.url === '/health') return json(200, { status: 'ok' });
+      if (req.method === 'GET' && req.url === '/ready') {
+        return deps.getSecret() ? json(200, { status: 'ready' }) : json(503, { status: 'registering' });
+      }
       if (req.method !== 'POST' || !['/mint', '/browser'].includes(req.url ?? '')) return json(404, { error: 'not found' });
       const authz = req.headers.authorization;
       const presented = authz && authz.startsWith('Bearer ') ? authz.slice(7) : undefined;

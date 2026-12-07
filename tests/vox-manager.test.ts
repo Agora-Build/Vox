@@ -92,6 +92,82 @@ exec /bin/bash "$@"
 
 afterEach(() => { fs.rmSync(dir, { recursive: true, force: true }); });
 
+const NEW_SERVICE_ID = "c".repeat(64);
+const PREVIOUS_SERVICE_ID = "d".repeat(64);
+const SERVICE_DIGEST = `sha256:${"b".repeat(64)}`;
+
+function mockDeployment(name: string) {
+  const repository = name === "vox-core" ? "vox" : name;
+  fs.writeFileSync(path.join(dir, "bin", "docker"), `#!/bin/bash
+echo "docker $*" >> "$VM_LOG"
+case "$1 \${2:-}" in
+  'container ls') if [ -n "\${VM_EXISTS:-}" ]; then echo ${PREVIOUS_SERVICE_ID}; fi ;;
+  'container inspect')
+    if [ -n "\${VM_WRONG_IMAGE:-}" ]; then echo postgres:18; else echo ghcr.io/agora-build/${repository}:old; fi ;;
+  'network inspect')
+    [ -z "\${VM_CORE_NETWORK_FAIL:-}" ] || exit 1
+    if [[ "$4" = *'.Containers'* ]]; then
+      if [ -z "\${VM_BROKER_MISSING_CORE:-}" ]; then echo vox-core; fi
+    elif [[ "$4" = *'.Driver'* && "$4" != *'.Internal'* ]]; then
+      echo "\${VM_BROKER_DRIVER:-bridge}"
+    else echo "\${VM_CORE_PUBLISH_ENABLED:-true}"; fi ;;
+  'create --quiet')
+    for ((i=1; i<=$#; i++)); do
+      next=$((i+1))
+      case "\${!i}" in
+        --env-file) test -r "\${!next}" || exit 97 ;;
+        --cidfile) printf '%s' '${NEW_SERVICE_ID}' > "\${!next}" ;;
+      esac
+    done
+    [ -z "\${VM_CREATE_FAIL:-}" ] ;;
+  'image inspect')
+    if [[ "$*" == *RepoDigests* ]]; then echo ghcr.io/agora-build/${repository}@${SERVICE_DIGEST}
+    else echo sha256:${"a".repeat(64)}; fi ;;
+  'inspect --format')
+    case "$3" in
+      *Config.Env*) echo 'DATABASE_URL=postgresql://vox:fixture-password@vox-db:5432/vox' ;;
+      '{{.Name}}')
+        if [ -f "$VM_LOG.old-name" ]; then cat "$VM_LOG.old-name"; else echo /${name}; fi ;;
+      *RestartPolicy*) echo always ;;
+      '{{.State.Status}}')
+        if [ "$4" = ${PREVIOUS_SERVICE_ID} ]; then echo "\${VM_OLD_STATE:-running}"
+        elif [ -f "$VM_LOG.updated-state" ]; then cat "$VM_LOG.updated-state"
+        else echo "\${VM_NEW_STATE:-running}"; fi ;;
+      *) exit 99 ;;
+    esac ;;
+  'start ${NEW_SERVICE_ID}')
+    touch "$VM_LOG.started"
+    [ -z "\${VM_START_FAIL:-}" ] ;;
+  'start ${PREVIOUS_SERVICE_ID}') exit 0 ;;
+  'update --restart')
+    if [ "$4" = ${NEW_SERVICE_ID} ] && [ -n "\${VM_UPDATED_STATE:-}" ]; then
+      echo "$VM_UPDATED_STATE" > "$VM_LOG.updated-state"
+    fi ;;
+  'rename ${PREVIOUS_SERVICE_ID}') echo "/$3" > "$VM_LOG.old-name" ;;
+  'exec ${NEW_SERVICE_ID}')
+    if [ -n "\${VM_BROKER_EXIT_AFTER_HEALTH:-}" ]; then echo exited > "$VM_LOG.updated-state"; fi
+    echo ready ;;
+  'run --rm')
+    case "\${!#}" in
+      backup)
+        printf '18\\n%s\\nVOX_BACKUP_DATABASE=postgresql://vox@vox-db/vox\\nPGPASSWORD=fixture-password\\n' '${"a".repeat(64)}' ;;
+      state)
+        if [ -e "$VM_LOG.started" ] && [ -n "\${VM_SCHEMA_CHANGED:-}" ]; then echo '${"b".repeat(64)}'
+        else echo '${"a".repeat(64)}'; fi ;;
+      --file=/dev/null) cat > /dev/null; [ -z "\${VM_VERIFY_FAIL:-}" ] ;;
+      *'/api/health') [ -z "\${VM_CORE_UNREACHABLE:-}" ] ;;
+      *)
+        [[ "$*" = *VOX_BACKUP_IDENTITY* ]] || exit 97
+        if [ -z "\${VM_DUMP_FAIL:-}\${VM_DATABASE_MISMATCH:-}" ]; then printf fake-custom-archive; else exit 98; fi ;;
+    esac ;;
+  *)
+    case "$1" in pull|stop|rename|rm) exit 0 ;; *) exit 99 ;; esac ;;
+esac
+`, { mode: 0o755 });
+  fs.writeFileSync(path.join(dir, "bin", "curl"), '#!/bin/bash\necho "curl $*" >> "$VM_LOG"\n', { mode: 0o755 });
+  fs.writeFileSync(path.join(dir, "bin", "sleep"), "#!/bin/bash\nexit 0\n", { mode: 0o755 });
+}
+
 describe("Core deployment and env preflight", () => {
   const coreEnv = [
     "DATABASE_URL=postgresql://vox:fixture-password@vox-db:5432/vox",
@@ -109,63 +185,34 @@ describe("Core deployment and env preflight", () => {
     return envFile;
   }
 
-  function mockCoreDeployment() {
-    fs.writeFileSync(path.join(dir, "bin", "docker"), `#!/bin/bash
-echo "docker $*" >> "$VM_LOG"
-case "$1 \${2:-}" in
-  'container inspect')
-    if [ "$3" = vox-core ]; then test -n "\${VM_CORE_EXISTS:-}"; exit $?; fi
-    if [ -f "$VM_LOG.updated-state" ]; then cat "$VM_LOG.updated-state"
-    else printf '%s\\n' "\${VM_CORE_STATE:-running}"; fi ;;
-  'network inspect')
-    test -z "\${VM_CORE_NETWORK_FAIL:-}" || exit 1
-    echo "\${VM_CORE_PUBLISH_ENABLED:-true}" ;;
-  'create --quiet')
-    while [ "$#" -gt 0 ]; do
-      if [ "$1" = --env-file ]; then test -r "$2" || exit 97; break; fi
-      shift
-    done
-    echo core-container-id ;;
-  'container start') test -z "\${VM_CORE_START_FAIL:-}" ;;
-  'container update')
-    test "$5" = core-container-id || exit 98
-    if [ -n "\${VM_CORE_UPDATED_STATE:-}" ]; then printf '%s\\n' "$VM_CORE_UPDATED_STATE" > "$VM_LOG.updated-state"; fi ;;
-  'container rm') test "$3" = core-container-id ;;
-  *) exit 99 ;;
-esac
-`, { mode: 0o755 });
-    fs.writeFileSync(path.join(dir, "bin", "curl"), '#!/bin/bash\necho "curl $*" >> "$VM_LOG"\n', { mode: 0o755 });
-  }
-
   it("creates, starts and checks Core with the default env file", () => {
-    mockCoreDeployment();
+    mockDeployment("vox-core");
     writeCoreEnv((coreEnv + '\nLITERAL=$(touch "$VM_EXECUTED")').replaceAll("\n", "\r\n"));
     const result = run(["vox"]);
     expect(result.status).toBe(0);
-    expect(result.calls).toContain("--name vox-core --network vox-private --env-file vox-core.env --publish 127.0.0.1:5000:5000 ghcr.io/agora-build/vox:latest");
-    expect(result.calls).toContain("docker container start core-container-id");
+    expect(result.calls).toContain(`--network vox-private --network-alias vox-core --env-file vox-core.env --publish 127.0.0.1:5000:5000 ghcr.io/agora-build/vox@${SERVICE_DIGEST}`);
+    expect(result.calls).toContain(`docker start ${NEW_SERVICE_ID}`);
     expect(result.calls).toContain("http://127.0.0.1:5000/api/health");
-    expect(result.calls).toMatch(/curl [^\n]+\/api\/health\ndocker container update --restart unless-stopped core-container-id/);
+    expect(result.calls.indexOf("/api/health")).toBeLessThan(result.calls.indexOf(`docker rename ${NEW_SERVICE_ID} vox-core`));
     expect(result.out).toContain("Vox Core is ready at http://127.0.0.1:5000");
     expect(result.calls + result.out).not.toContain("fixture-password");
     expect(fs.existsSync(executed)).toBe(false);
   });
 
   it("uses the selected env path, network, port and image digest", () => {
-    mockCoreDeployment();
+    mockDeployment("vox-core");
     const digest = `sha256:${"a".repeat(64)}`;
     const envFile = writeCoreEnv(`${coreEnv}\nPORT=05001\nVOX_CORE_NETWORK=app-db\nVOX_CORE_VERSION=${digest}`, 0o600, "core config.env");
     const result = run(["vox", "--env", envFile]);
     expect(result.status).toBe(0);
-    expect(result.calls).toContain(`--network app-db --env-file ${envFile} --publish 127.0.0.1:5001:5001 ghcr.io/agora-build/vox@${digest}`);
+    expect(result.calls).toContain(`--network app-db --network-alias vox-core --env-file ${envFile} --publish 127.0.0.1:5001:5001 ghcr.io/agora-build/vox@${digest}`);
     expect(result.calls).toContain("http://127.0.0.1:5001/api/health");
   });
 
   it.each([
-    ["VM_CORE_EXISTS", "already exists"],
     ["VM_CORE_NETWORK_FAIL", "Check the Docker network vox-private"],
   ])("stops before creating the container when %s is set", (variable, message) => {
-    mockCoreDeployment();
+    mockDeployment("vox-core");
     writeCoreEnv();
     const result = run(["vox"], { env: { [variable]: "1" } });
     expect(result.status).toBe(1);
@@ -174,16 +221,16 @@ esac
   });
 
   it("removes only the new container if Docker cannot start it", () => {
-    mockCoreDeployment();
+    mockDeployment("vox-core");
     writeCoreEnv();
-    const result = run(["vox"], { env: { VM_CORE_START_FAIL: "1" } });
+    const result = run(["vox"], { env: { VM_START_FAIL: "1" } });
     expect(result.status).toBe(1);
-    expect(result.out).toContain("Could not start vox-core");
-    expect(result.calls).toContain("docker container rm core-container-id");
+    expect(result.out).toContain("could not start vox-core");
+    expect(result.calls).toContain(`docker rm -f ${NEW_SERVICE_ID}`);
   });
 
   it("rejects a network where Docker disables port publishing", () => {
-    mockCoreDeployment();
+    mockDeployment("vox-core");
     writeCoreEnv();
     const result = run(["vox"], { env: { VM_CORE_PUBLISH_ENABLED: "false" } });
     expect(result.status).toBe(1);
@@ -192,22 +239,66 @@ esac
   });
 
   it("reports failure if Core stops while the restart policy is set", () => {
-    mockCoreDeployment();
+    mockDeployment("vox-core");
     writeCoreEnv();
-    const result = run(["vox"], { env: { VM_CORE_UPDATED_STATE: "exited" } });
+    const result = run(["vox"], { env: { VM_UPDATED_STATE: "exited" } });
     expect(result.status).toBe(1);
-    expect(result.out).toContain("Vox Core is exited");
+    expect(result.out).toContain("vox-core is exited");
     expect(result.out).not.toContain("is ready");
   });
 
   it.each(["exited", "restarting"])("reports an early startup failure when Core is %s", (state) => {
-    mockCoreDeployment();
+    mockDeployment("vox-core");
     writeCoreEnv();
-    const result = run(["vox"], { env: { VM_CORE_STATE: state } });
+    const result = run(["vox"], { env: { VM_NEW_STATE: state } });
     expect(result.status).toBe(1);
-    expect(result.out).toContain(`Vox Core is ${state}`);
-    expect(result.out).toContain("docker logs --tail 100 vox-core");
-    expect(result.calls).not.toMatch(/docker container (rm|update)/);
+    expect(result.out).toContain(`vox-core is ${state}`);
+    expect(result.calls).not.toContain("docker update --restart");
+  });
+
+  it("verifies a private PostgreSQL backup before stopping and retains the old Core", () => {
+    mockDeployment("vox-core");
+    writeCoreEnv();
+    const result = run(["vox"], { env: { VM_EXISTS: "1" } });
+    expect(result.status).toBe(0);
+    expect(result.calls.indexOf("--entrypoint pg_restore")).toBeLessThan(result.calls.indexOf(`docker stop ${PREVIOUS_SERVICE_ID}`));
+    const archive = path.join(dir, result.out.match(/PostgreSQL backup verified: (.+)/)![1]);
+    expect(fs.readFileSync(archive, "utf8")).toBe("fake-custom-archive");
+    expect(fs.statSync(archive).mode & 0o777).toBe(0o600);
+    expect(result.calls).not.toContain(`docker rm -f ${PREVIOUS_SERVICE_ID}`);
+    expect(result.out).toContain("Previous container: vox-core-previous-");
+    expect(result.calls + result.out).not.toContain("fixture-password");
+  });
+
+  it.each(["VM_CREATE_FAIL", "VM_DUMP_FAIL", "VM_VERIFY_FAIL", "VM_DATABASE_MISMATCH"])("keeps Core running when preflight fails with %s", (failure) => {
+    mockDeployment("vox-core");
+    writeCoreEnv();
+    const result = run(["vox"], { env: { VM_EXISTS: "1", [failure]: "1" } });
+    expect(result.status).toBe(1);
+    expect(result.calls).not.toContain("docker stop");
+  });
+
+  it("leaves a running Core candidate to finish migrations after readiness times out", () => {
+    mockDeployment("vox-core");
+    writeCoreEnv();
+    const timeoutScript = path.join(dir, "immediate-timeout.sh");
+    fs.writeFileSync(timeoutScript, ORIGINAL.replace("core_ready 300 prepare_core_backup", "core_ready 0 prepare_core_backup"));
+    const result = run(["vox"], { script: timeoutScript, env: { VM_EXISTS: "1" } });
+    expect(result.status).toBe(1);
+    expect(result.out).toContain("Candidate retained because database migrations may still be running");
+    expect(result.calls).not.toContain(`docker rm -f ${NEW_SERVICE_ID}`);
+    expect(result.calls).not.toContain(`docker start ${PREVIOUS_SERVICE_ID}`);
+    expect(result.out).toContain("PostgreSQL backup:");
+  });
+
+  it.each([false, true])("handles a startup failure based on the migration state (changed: %s)", (changed) => {
+    mockDeployment("vox-core");
+    writeCoreEnv();
+    const result = run(["vox"], { env: { VM_EXISTS: "1", VM_NEW_STATE: "exited", ...(changed ? { VM_SCHEMA_CHANGED: "1" } : {}) } });
+    expect(result.status).toBe(1);
+    expect(result.calls).toContain(`docker rm -f ${NEW_SERVICE_ID}`);
+    expect(result.calls.includes(`docker start ${PREVIOUS_SERVICE_ID}`)).toBe(!changed);
+    expect(result.out.includes("Restore a compatible database")).toBe(changed);
   });
 
   it("validates the default file with literal values, CRLF and no final newline", () => {
@@ -318,45 +409,22 @@ describe("broker deployment", () => {
     return envFile;
   }
 
-  function mockBrokerDocker() {
-    fs.writeFileSync(path.join(dir, "bin", "docker"), `#!/bin/bash
-echo "docker $*" >> "$VM_LOG"
-case "$1 $2" in
-  'container inspect')
-    if [ "$3" = --format ]; then
-      if [ -f "$VM_LOG.broker-exited" ]; then echo exited; else echo running; fi
-    else test -n "\${VM_BROKER_EXISTS:-}"; fi ;;
-  'network inspect')
-    if [[ "$4" = *'.Containers'* ]]; then
-      if [ -z "\${VM_BROKER_MISSING_CORE:-}" ]; then echo vox-core; fi
-    else echo "\${VM_BROKER_DRIVER:-bridge}"; fi ;;
-  'create --quiet') echo broker-container-id ;;
-  'container start') test -z "\${VM_BROKER_START_FAIL:-}" ;;
-  'exec broker-container-id')
-    if [ -n "\${VM_BROKER_EXIT_AFTER_HEALTH:-}" ]; then touch "$VM_LOG.broker-exited"; fi ;;
-  'container update'|'container rm') exit 0 ;;
-  *) exit 99 ;;
-esac
-`, { mode: 0o755 });
-    fs.writeFileSync(path.join(dir, "bin", "sleep"), "#!/bin/bash\nexit 0\n", { mode: 0o755 });
-  }
-
   it.each([["auth-session", 8200], ["rest", 8300]])("installs %s privately with the default configuration", (type, port) => {
-    mockBrokerDocker();
     const name = `vox-${type}-broker`;
+    mockDeployment(name);
     writeBrokerEnv(`${name}.env`, 'BROKER_REG_TOKEN=fixture-broker-token\nLITERAL=$(touch "$VM_EXECUTED")\n');
     const result = run(["broker", type]);
     expect(result.status).toBe(0);
-    expect(result.calls).toContain(`--name ${name} --network vox-private --env-file ${name}.env --env VOX_CORE_URL=http://vox-core:5000 --env BROKER_ADVERTISE_URL=http://${name}:${port} --env BROKER_PORT=${port} ghcr.io/agora-build/${name}:latest`);
+    expect(result.calls).toContain(`--network vox-private --network-alias ${name} --env-file ${name}.env --env VOX_CORE_URL=http://vox-core:5000 --env BROKER_ADVERTISE_URL=http://${name}:${port} --env BROKER_PORT=${port} ghcr.io/agora-build/${name}@${SERVICE_DIGEST}`);
     expect(result.calls).not.toContain("--publish");
-    expect(result.calls).toContain("docker container update --restart unless-stopped broker-container-id");
+    expect(result.calls).toContain(`docker update --restart unless-stopped ${NEW_SERVICE_ID}`);
     expect(result.out).toContain("Confirm registration and From Core reachability");
     expect(result.calls + result.out).not.toContain("fixture-broker-token");
     expect(fs.existsSync(executed)).toBe(false);
   });
 
   it("uses a selected env file and supports explicit broker routing and image pins", () => {
-    mockBrokerDocker();
+    mockDeployment("vox-rest-broker");
     const digest = `sha256:${"b".repeat(64)}`;
     const envFile = writeBrokerEnv("rest broker.env", [
       "BROKER_REG_TOKEN=fixture-broker-token", "VOX_BROKER_NETWORK=site-network",
@@ -365,7 +433,7 @@ esac
     ].join("\n"));
     const result = run(["broker", "rest", "--env", envFile]);
     expect(result.status).toBe(0);
-    expect(result.calls).toContain(`--network site-network --env-file ${envFile} --env VOX_CORE_URL=https://core.example.test --env BROKER_ADVERTISE_URL=http://broker.internal:9000 --env BROKER_PORT=9000 ghcr.io/agora-build/vox-rest-broker@${digest}`);
+    expect(result.calls).toContain(`--network site-network --network-alias vox-rest-broker --env-file ${envFile} --env VOX_CORE_URL=https://core.example.test --env BROKER_ADVERTISE_URL=http://broker.internal:9000 --env BROKER_PORT=9000 ghcr.io/agora-build/vox-rest-broker@${digest}`);
   });
 
   it.each([
@@ -390,12 +458,12 @@ esac
   });
 
   it.each([
-    [{ VM_BROKER_EXISTS: "1" }, "already exists"],
+    [{ VM_EXISTS: "1", VM_WRONG_IMAGE: "1" }, "belongs to another image"],
     [{ VM_BROKER_DRIVER: "host" }, "require a Docker bridge or overlay"],
     [{ VM_BROKER_DRIVER: "macvlan" }, "require a Docker bridge or overlay"],
     [{ VM_BROKER_MISSING_CORE: "1" }, "Attach vox-core to vox-private"],
   ])("refuses an occupied name or an unsuitable network before creation", (env, message) => {
-    mockBrokerDocker();
+    mockDeployment("vox-rest-broker");
     writeBrokerEnv("vox-rest-broker.env", "BROKER_REG_TOKEN=fixture-broker-token\n");
     const result = run(["broker", "rest"], { env });
     expect(result.status).toBe(1);
@@ -403,21 +471,39 @@ esac
     expect(result.calls).not.toContain("docker create");
   });
 
-  it("cleans up only its own container after Docker rejects start", () => {
-    mockBrokerDocker();
+  it("keeps the old broker running if Core is unreachable before cutover", () => {
+    mockDeployment("vox-rest-broker");
     writeBrokerEnv("vox-rest-broker.env", "BROKER_REG_TOKEN=fixture-broker-token\n");
-    const result = run(["broker", "rest"], { env: { VM_BROKER_START_FAIL: "1" } });
+    const result = run(["broker", "rest"], { env: { VM_EXISTS: "1", VM_CORE_UNREACHABLE: "1" } });
     expect(result.status).toBe(1);
-    expect(result.calls).toContain("docker container rm broker-container-id");
+    expect(result.calls).not.toContain("docker stop");
+    expect(result.out).toContain("Core is unreachable");
+  });
+
+  it("rolls back a broker when the replacement cannot start", () => {
+    mockDeployment("vox-rest-broker");
+    writeBrokerEnv("vox-rest-broker.env", "BROKER_REG_TOKEN=fixture-broker-token\n");
+    const result = run(["broker", "rest"], { env: { VM_EXISTS: "1", VM_START_FAIL: "1" } });
+    expect(result.status).toBe(1);
+    expect(result.calls).toContain(`docker start ${PREVIOUS_SERVICE_ID}`);
+    expect(result.calls).toContain(`docker update --restart always ${PREVIOUS_SERVICE_ID}`);
+  });
+
+  it("cleans up only its own container after Docker rejects start", () => {
+    mockDeployment("vox-rest-broker");
+    writeBrokerEnv("vox-rest-broker.env", "BROKER_REG_TOKEN=fixture-broker-token\n");
+    const result = run(["broker", "rest"], { env: { VM_START_FAIL: "1" } });
+    expect(result.status).toBe(1);
+    expect(result.calls).toContain(`docker rm -f ${NEW_SERVICE_ID}`);
   });
 
   it("reports a broker exit after the listener answers without enabling restarts", () => {
-    mockBrokerDocker();
+    mockDeployment("vox-rest-broker");
     writeBrokerEnv("vox-rest-broker.env", "BROKER_REG_TOKEN=fixture-broker-token\n");
     const result = run(["broker", "rest"], { env: { VM_BROKER_EXIT_AFTER_HEALTH: "1" } });
     expect(result.status).toBe(1);
-    expect(result.out).toContain("vox-rest-broker is exited");
-    expect(result.calls).not.toContain("docker container update");
+    expect(result.out).not.toContain("is ready");
+    expect(result.calls).not.toContain(`docker rename ${NEW_SERVICE_ID} vox-rest-broker`);
   });
 });
 
@@ -443,6 +529,10 @@ describe("management command dispatch", () => {
     expect(result.out).toContain("self");
     expect(result.out).toContain("vox check-env");
     expect(result.out.match(/Manual download/g)).toHaveLength(1);
+    expect(result.out).toContain("Manual container rollback");
+    expect(result.out).toContain("Manual PostgreSQL restore");
+    expect(result.out).toContain("vox-postgres.sh restore vox-db vox_restore");
+    expect(result.out).toContain("vox --env vox-core-recovery.env");
     expect(result.out).toContain("curl -fsSL --proto '=https' --proto-redir '=https'");
     expect(result.out).toContain("-o vox-manager.sh");
     expect(result.out).toContain(DOWNLOAD_URL);
