@@ -11,7 +11,7 @@ import { AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent, 
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
-import { Checkbox } from "@/components/ui/checkbox";
+import { Switch } from "@/components/ui/switch";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip";
 import { Pagination, PaginationContent, PaginationItem, PaginationLink, PaginationNext, PaginationPrevious, PaginationEllipsis } from "@/components/ui/pagination";
@@ -550,10 +550,10 @@ function JobsTab({ view }: { view: EvalJobsView }) {
         )}
 
         <div className="flex items-center gap-2 sm:ml-auto">
-          <Checkbox
+          <Switch
             id="jobs-all-visible"
             checked={scope === "visible"}
-            onCheckedChange={(checked) => changeFilters({ scope: checked === true ? "visible" : "mine" })}
+            onCheckedChange={(checked) => changeFilters({ scope: checked ? "visible" : "mine" })}
           />
           <Label htmlFor="jobs-all-visible" className="cursor-pointer">All visible jobs</Label>
           <Popover>
