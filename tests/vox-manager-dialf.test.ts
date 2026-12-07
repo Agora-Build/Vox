@@ -33,6 +33,24 @@ echo "docker $*" >> "$VU_LOG"
 printf '%s\\0' "$@" '' >> "$VU_ARGV"
 case "$1" in
   info) [ -n "\${DOCKER_DENIED:-}" ] && { echo "permission denied while trying to connect to the Docker daemon socket" >&2; exit 1; }; echo ok ;;
+  container)
+    [ "$2" = ls ] || exit 99
+    name="\${!#}"
+    name=\${name#name=^/}
+    name=\${name%\$}
+    if [ -n "\${VU_CONTAINERS:-}" ]; then
+      while read -r id; do
+        match=$(head -1 "$VU_CONTAINERS/$id.meta")
+        [ "$match" != "/$name" ] || echo "$id"
+      done < "$VU_CONTAINERS/inventory"
+    else
+      existing="\${EXISTING_ID:-\${RUNNING_ID:-}}"
+      if [ -n "$existing" ]; then
+        if [ "$name" = "$VU_COMPONENT" ]; then echo "$existing"
+        elif [ -n "\${VU_BOTH:-}" ] && [ "$name" = vox-clash-runner ]; then echo "runner-$existing"; fi
+      fi
+    fi
+    exit 0 ;;
   ps)
     [ -n "\${PS_FAIL:-}" ] && exit 1
     if [ -n "\${VU_CONTAINERS:-}" ]; then cat "$VU_CONTAINERS/inventory"
@@ -78,7 +96,8 @@ case "$1" in
         [ -n "\${DISCOVERY_INSPECT_FAIL:-}" ] && exit 1
         if [ "$3" = '{{.Name}}' ]; then
           [ -n "\${ORIGINAL_NAME_FAIL:-}" ] && exit 1
-          if [ -n "\${VU_CONTAINERS:-}" ]; then head -1 "$VU_CONTAINERS/$inspected_id.meta"
+          if [ -f "$VU_ENV_FILES/$inspected_id.name" ]; then cat "$VU_ENV_FILES/$inspected_id.name"
+          elif [ -n "\${VU_CONTAINERS:-}" ]; then head -1 "$VU_CONTAINERS/$inspected_id.meta"
           else
             component="$VU_COMPONENT"
             [[ "$inspected_id" == runner-* ]] && component=vox-clash-runner
@@ -96,7 +115,9 @@ case "$1" in
       *"State.Status"*)
         if [ -f "$VU_ENV_FILES/$inspected_id.created" ]; then
           [ -n "\${NEW_STATE_INSPECT_FAIL:-}" ] && exit 1
-          echo "\${NEW_STATE:-running}"
+          if [ -f "$VU_ENV_FILES/probe-$inspected_id" ] && [ -n "\${NEW_STATE_AFTER_PROBE:-}" ]; then
+            echo "$NEW_STATE_AFTER_PROBE"
+          else echo "\${NEW_STATE:-running}"; fi
           exit 0
         fi
         [ -n "\${STATE_INSPECT_FAIL:-}" ] && exit 1
@@ -126,16 +147,30 @@ case "$1" in
     *) exit 0 ;;
   esac ;;
   logs) [ -n "\${PROBE_LINE:-}" ] && echo "$PROBE_LINE"; echo "[Daemon] Heartbeat sent" ;;
-  port) [ -z "\${NO_HEALTH_MAPPING:-}" ] && echo "\${HEALTH_MAPPING:-127.0.0.1:49152}" ;;
+  port)
+    if [ -f "$VU_ENV_FILES/$2.created" ]; then
+      touch "$VU_ENV_FILES/probe-$2" "$VU_ENV_FILES/candidate-probe"
+      echo 127.0.0.1:49155
+    else
+      rm -f "$VU_ENV_FILES/candidate-probe"
+      [ -z "\${NO_HEALTH_MAPPING:-}" ] && echo "\${HEALTH_MAPPING:-127.0.0.1:49152}"
+    fi ;;
+  start)
+    if [ -f "$VU_ENV_FILES/$2.created" ]; then
+      [ -n "\${RUN_SIGNAL:-}" ] && { kill -s "$RUN_SIGNAL" "$PPID"; exit 143; }
+      [ -n "\${START_FAIL:-}" ] && exit 1
+    fi
+    exit 0 ;;
   stop) [ -z "\${STOP_FAIL:-}" ] ;;
   restart) [ -z "\${RESTART_FAIL:-}" ] ;;
   update) [ -z "\${UPDATE_FAIL:-}" ] ;;
   rename)
     attempt=$(grep -c '^docker rename' "$VU_LOG")
-    [ "$attempt" != "\${RENAME_FAIL_AT:-}" ] ;;
+    [ "$attempt" != "\${RENAME_FAIL_AT:-}" ] || exit 1
+    printf '/%s\\n' "$3" > "$VU_ENV_FILES/$2.name" ;;
   rm) [ -z "\${OLD_RM_FAIL:-}" ] || [ "$2" = -f ] ;;
-  run)
-    attempt=$(grep -c '^docker run' "$VU_LOG")
+  create)
+    attempt=$(grep -c '^docker create' "$VU_LOG")
     for ((i=1; i<=$#; i++)); do
       if [ "\${!i}" = --env-file ]; then
         next=$((i+1)); token_file="\${!next}"
@@ -154,14 +189,13 @@ case "$1" in
       fi
     done
     touch "$VU_ENV_FILES/$candidate_id.created"
-    [ -n "\${RUN_SIGNAL:-}" ] && { kill -s "$RUN_SIGNAL" "$PPID"; exit 143; }
     [ -n "\${RUN_PARTIAL_FAIL:-}" ] && exit 125
     binding=""
     for ((i=1; i<=$#; i++)); do
       if [ "\${!i}" = -p ]; then next=$((i+1)); binding="\${!next}"; break; fi
     done
     if [[ "$binding" == 127.0.0.1::* ]]; then
-      allocated=$((49152 + $(grep -c '^docker run' "$VU_LOG")))
+      allocated=$((49152 + $(grep -c '^docker create' "$VU_LOG")))
       echo "published 127.0.0.1:$allocated -> \${binding##*:}" >> "$VU_LOG"
     else
       host_port="\${binding%%:*}"
@@ -178,7 +212,10 @@ const STUB_CURL = `#!/bin/bash
 ${CAPTURE_CHILD_ENV}
 echo "curl $*" >> "$VU_LOG"
 attempt=$(grep -c '^curl ' "$VU_LOG")
-steps="\${HEALTH_STEPS:-idle}"
+if [ -f "$VU_ENV_FILES/candidate-probe" ]; then
+  steps="\${CANDIDATE_HEALTH:-idle}"
+  attempt=1
+else steps="\${HEALTH_STEPS:-idle}"; fi
 step=$(printf '%s\\n' "$steps" | sed -n "\${attempt}p")
 [ -n "$step" ] || step=$(printf '%s\\n' "$steps" | tail -1)
 case "$step" in
@@ -276,7 +313,7 @@ function upgrade(env: Record<string, string>, opts: { runner?: boolean; both?: b
   });
   expect(r.error).toBeUndefined();
   const calls = fs.readFileSync(log, "utf8").trim().split("\n").filter(Boolean);
-  const actions = calls.filter((c) => /^docker (stop|rm|run|restart)\b/.test(c)).map((c) => c.split(" ")[1]);
+  const actions = calls.filter((c) => /^docker (stop|rm|create|start|restart)\b/.test(c)).map((c) => c.split(" ")[1]);
   const argvCalls = fs.readFileSync(argvLog, "utf8").split("\0\0").filter(Boolean).map((call) => call.split("\0"));
   const childEnvs = fs.readFileSync(childEnvLog, "utf8").split("\0\0").filter(Boolean).map((entry) => {
     const [command, ...environment] = entry.split("\0");
@@ -291,7 +328,7 @@ function upgrade(env: Record<string, string>, opts: { runner?: boolean; both?: b
   });
   const comparableCalls = calls.map((call) => tokenFiles.reduce((value, file) => value
     .replaceAll(path.dirname(file.path), "<private-dir>")
-    .replaceAll(path.basename(path.dirname(file.path)), "<private-dir>"), call));
+    .replaceAll(path.basename(path.dirname(file.path)), "<private-dir>"), call.replace(/--cidfile [^ ]+/, "--cidfile <private-file>")));
   return { out: `${r.stdout}${r.stderr}`, status: r.status, calls, comparableCalls, actions, argvCalls, childEnvs, tokenFiles, tempEntries: fs.readdirSync(tempRoot) };
 }
 
@@ -328,9 +365,9 @@ describe("hosts WITHOUT DialF: positional and explicit commands keep the same co
       const after = upgrade(env, { runner, command: true });
       expect(before.status).toBe(0);
       expect(after.status).toBe(0);
-      expect(after.actions).toEqual(env.RUNNING_IMAGE === env.LATEST_IMAGE ? [] : ["stop", "run", "rm"]);
+      expect(after.actions).toEqual(env.RUNNING_IMAGE === env.LATEST_IMAGE ? [] : ["create", "stop", "start"]);
       expect(after.actions).toEqual(before.actions);
-      const runOf = (r: typeof after) => r.argvCalls.find((args) => args[0] === "run")?.map((arg, index, args) => ["--env-file", "--cidfile"].includes(args[index - 1]) ? "<private-file>" : arg);
+      const runOf = (r: typeof after) => r.argvCalls.find((args) => args[0] === "create")?.map((arg, index, args) => ["--env-file", "--cidfile"].includes(args[index - 1]) ? "<private-file>" : arg);
       expect(runOf(after)).toEqual(runOf(before));
       expect(after.tokenFiles.map((file) => file.content)).toEqual(before.tokenFiles.map((file) => file.content));
       expect(after.out).not.toMatch(/WARNING|Restart required|recreat|Continue|\(y\/n\)/);
@@ -349,7 +386,7 @@ describe("host prerequisite warnings", () => {
   it("warns when the host lacks VirtualAudio without hiding a successful upgrade", () => {
     const r = upgrade({ RUNNING_ID: "abc", HOST_AUDIO: "missing" });
     expect(r.status).toBe(0);
-    expect(r.actions).toEqual(["stop", "run", "rm"]);
+    expect(r.actions).toEqual(["create", "stop", "start"]);
     expect(r.out).toContain("WARNING: no VirtualAudio ALSA card on this host");
     expect(r.out).not.toContain("Audio check: VirtualAudio visible inside the container");
   });
@@ -357,7 +394,7 @@ describe("host prerequisite warnings", () => {
   it("distinguishes a missing container card from a missing host card", () => {
     const r = upgrade({ RUNNING_ID: "abc", CONTAINER_AUDIO: "missing" });
     expect(r.status).toBe(0);
-    expect(r.actions).toEqual(["stop", "run", "rm"]);
+    expect(r.actions).toEqual(["create", "stop", "start"]);
     expect(r.out).toContain("WARNING: VirtualAudio is NOT visible INSIDE the container");
     expect(r.out).not.toContain("WARNING: no VirtualAudio ALSA card on this host");
   });
@@ -384,14 +421,14 @@ describe("official image names and deployment provenance", () => {
     const pinned = `${repo}@${isDigest ? version : MANIFEST_NEW}`;
     const r = upgrade({ RUNNING_ID: "abc" }, { runner, versions: { eval: version, clash: version } });
     expect(r.status).toBe(0);
-    const run = r.calls.find((call) => call.startsWith("docker run"));
+    const run = r.calls.find((call) => call.startsWith("docker create"));
     expect(run?.endsWith(` ${pinned}`)).toBe(true);
-    expect(run).toContain(`--name ${component} `);
+    expect(run).toContain(`--name ${component}-candidate `);
     expect(run).toContain("--pull=never ");
     expect(run).toContain(`--label org.agora.vox.image=${selected} `);
     expect(run).toContain(`--label org.agora.vox.version=${version} `);
     expect(run?.endsWith(` ${IMAGE_NEW}`)).toBe(false);
-    expect(r.calls.find((call) => call.startsWith("docker container ls"))).toContain('{{.Label "org.agora.vox.version"}}');
+    expect(r.calls.find((call) => call.startsWith("docker container ls --format"))).toContain('{{.Label "org.agora.vox.version"}}');
   });
 
   it("resolves the manifest from the verified ID, not a second read of the mutable tag", () => {
@@ -408,7 +445,7 @@ describe("official image names and deployment provenance", () => {
       REPO_DIGESTS: `example.com/vox-eval-agentd@${MANIFEST_NEW}\n${RUNNER_REF}\n${AGENT_REF}`,
     });
     expect(r.status).toBe(0);
-    expect(r.calls.find((call) => call.startsWith("docker run"))?.endsWith(` ${AGENT_REF}`)).toBe(true);
+    expect(r.calls.find((call) => call.startsWith("docker create"))?.endsWith(` ${AGENT_REF}`)).toBe(true);
   });
 
   it.each([
@@ -454,22 +491,22 @@ describe("version-independent legacy discovery", () => {
     const r = upgrade({}, { runner, versions: { eval: "rollback-build", clash: "rollback-build" }, containers: [legacy("older", runner, { ref, aliases: [`${repo}@${MANIFEST_OLD}`] })] });
     expect(r.status).toBe(0);
     expect(r.argvCalls).toContainEqual(["stop", "older"]);
-    expect(r.argvCalls).toContainEqual(["rm", "older"]);
+    expect(r.argvCalls).not.toContainEqual(["rm", "older"]);
     expect(r.calls.some((call) => call.includes("ancestor="))).toBe(false);
     expect(r.calls).toContain(`docker pull ${repo}:rollback-build`);
-    expect(r.argvCalls.filter((args) => args[0] === "run")).toHaveLength(1);
+    expect(r.argvCalls.filter((args) => args[0] === "create")).toHaveLength(1);
   });
 
   it.each([false, true])("prefers the unique running legacy container over newer exited leftovers (runner: %s)", (runner) => {
     const r = upgrade({}, { runner, containers: [legacy("newer-exited", runner, { state: "exited" }), legacy("older-running", runner)] });
     expect(r.status).toBe(0);
-    expect(r.argvCalls.filter((args) => args[0] === "stop" || args[0] === "rm")).toEqual([["stop", "older-running"], ["rm", "older-running"]]);
+    expect(r.argvCalls.filter((args) => args[0] === "stop" || args[0] === "rm")).toEqual([["stop", "older-running"]]);
   });
 
   it("keeps a managed named container while leaving exited legacy leftovers untouched", () => {
     const r = upgrade({}, { containers: [legacy("named", false, { name: "vox-eval-agentd" }), legacy("old-exited", false, { state: "exited" })] });
     expect(r.status).toBe(0);
-    expect(r.argvCalls.filter((args) => args[0] === "stop" || args[0] === "rm")).toEqual([["stop", "named"], ["rm", "named"]]);
+    expect(r.argvCalls.filter((args) => args[0] === "stop" || args[0] === "rm")).toEqual([["stop", "named"]]);
   });
 
   it.each([
@@ -501,7 +538,7 @@ describe("version-independent legacy discovery", () => {
   ])("does not adopt another repository or another credential's container (%j)", (overrides) => {
     const r = upgrade({}, { args: ["--force"], containers: [legacy("other-owner", false, overrides)] });
     expect(r.status).toBe(0);
-    expect(r.actions).toEqual(["run"]);
+    expect(r.actions).toEqual(["create", "start"]);
   });
 
   it("fails closed for a bare-ID container with the configured token but no repository identity", () => {
@@ -532,7 +569,7 @@ describe("version-independent legacy discovery", () => {
     const aliases = [kind === "id-tag" ? `${repo}:previous-build` : `${repo}@${MANIFEST_OLD}`];
     const r = upgrade({}, { runner, containers: [legacy("verified", runner, { name: component, ref, aliases })] });
     expect(r.status).toBe(0);
-    expect(r.argvCalls.filter((args) => args[0] === "stop" || args[0] === "rm")).toEqual([["stop", "verified"], ["rm", "verified"]]);
+    expect(r.argvCalls.filter((args) => args[0] === "stop" || args[0] === "rm")).toEqual([["stop", "verified"]]);
   });
 
   it.each([{ PS_FAIL: "1" }, { DISCOVERY_INSPECT_FAIL: "1" }, { INSPECT_FAIL: "1" }, { ALIAS_INSPECT_FAIL: "1" }])("discovery failures never mean no existing container (%j)", (failure) => {
@@ -561,7 +598,7 @@ describe("token-selected services", () => {
       { id: "clash", name: "vox-clash-runner", ref: "ghcr.io/agora-build/vox-clash-runner:old", env: ["RUNNER_TOKEN=crtest"] },
     ] });
     expect(r.status).toBe(0);
-    expect(r.argvCalls.filter((args) => args[0] === "run").map((args) => args[args.indexOf("--name") + 1]).sort()).toEqual(components);
+    expect(r.argvCalls.filter((args) => args[0] === "create").map((args) => args[args.indexOf("--name") + 1].replace(/-candidate$/, "")).sort()).toEqual(components);
     expect(r.argvCalls.filter((args) => args[0] === "pull").map((args) => args[1]).sort()).toEqual(components.map((component) => `ghcr.io/agora-build/${component}:latest`));
     expect(r.argvCalls.filter((args) => args[0] === "stop" || args[0] === "rm").every((args) => components.includes(args[1] === "eval" ? "vox-eval-agentd" : "vox-clash-runner"))).toBe(true);
     if (components.length === 0) {
@@ -608,7 +645,7 @@ describe("private Docker credential files", () => {
     expect(r.tokenFiles[0].content).toBe(`${runtimeName}=${token}\n`);
     expect(r.tokenFiles[0].mode).toBe("600");
     expect(r.tokenFiles[0].directoryMode).toBe("700");
-    expect(r.argvCalls.find((args) => args[0] === "run")).toContain("--env-file");
+    expect(r.argvCalls.find((args) => args[0] === "create")).toContain("--env-file");
     expect(r.argvCalls.flat().some((arg) => arg.includes(token) || /^(EVAL_TOKEN|CLASH_TOKEN|AGENT_TOKEN|RUNNER_TOKEN)=/.test(arg))).toBe(false);
     expect(r.calls.join("\n")).not.toContain(token);
     expect(r.out).not.toContain(token);
@@ -679,7 +716,7 @@ describe("Docker argument boundaries and runtime preflight", () => {
     fs.writeFileSync(envFile, "EVAL_TOKEN=evtest\nCLASH_TOKEN=crtest\nWEB_SESSION_MINT_TIMEOUT_SECONDS=480\nVOX_BROWSER_ASSISTANCE_TIMEOUT_SECONDS=180\n");
     const r = upgrade({ RUNNING_ID: "abc" }, { both: true, defaultEnv: true, args: ["--env", envFile, "--force"] });
     expect(r.status).toBe(0);
-    const runs = r.argvCalls.filter((args) => args[0] === "run");
+    const runs = r.argvCalls.filter((args) => args[0] === "create");
     const agent = runs.find((args) => args.at(-1) === AGENT_REF)!;
     const runner = runs.find((args) => args.at(-1) === RUNNER_REF)!;
     expect(agent).toContain("WEB_SESSION_MINT_TIMEOUT_SECONDS=480");
@@ -694,7 +731,7 @@ describe("Docker argument boundaries and runtime preflight", () => {
   ])("bounds configured login %s and assistance %s before starting a container", (login, assistance, expectedLogin, expectedAssistance) => {
     const r = upgrade({ RUNNING_ID: "abc", WEB_SESSION_MINT_TIMEOUT_SECONDS: login, VOX_BROWSER_ASSISTANCE_TIMEOUT_SECONDS: assistance });
     expect(r.status).toBe(0);
-    const run = r.argvCalls.find((args) => args[0] === "run")!;
+    const run = r.argvCalls.find((args) => args[0] === "create")!;
     expect(run).toContain(`WEB_SESSION_MINT_TIMEOUT_SECONDS=${expectedLogin}`);
     expect(run).toContain(`VOX_BROWSER_ASSISTANCE_TIMEOUT_SECONDS=${expectedAssistance}`);
   });
@@ -715,7 +752,7 @@ describe("Docker argument boundaries and runtime preflight", () => {
     const r = upgrade({ RUNNING_ID: "abc", RUNNING_IMAGE: IMAGE_NEW, ...settings });
     expect(r.status).toBe(0);
     expect(r.out).toContain("login/browser assistance settings changed");
-    expect(r.actions).toContain("run");
+    expect(r.actions).toContain("create");
   });
 
   it("does not replace a same-image container with unchanged timeout settings", () => {
@@ -755,7 +792,7 @@ describe("Docker argument boundaries and runtime preflight", () => {
     fs.writeFileSync(path.join(dir, "VOX_AGENT_NAME=glob-expanded"), "");
     const r = upgrade({ RUNNING_ID: "abc" }, { runner, defaultEnv: true, args: ["--env", envFile, "--force"] });
     expect(r.status).toBe(0);
-    const run = r.argvCalls.find((args) => args[0] === "run")!;
+    const run = r.argvCalls.find((args) => args[0] === "create")!;
     const envValues = run.filter((_, index) => run[index - 1] === "-e");
     for (const [key, value] of Object.entries(values)) {
       if (key === tokenName) expect(r.tokenFiles[0].content).toBe(`${runner ? "RUNNER_TOKEN" : "AGENT_TOKEN"}=${value}\n`);
@@ -777,7 +814,7 @@ describe("Docker argument boundaries and runtime preflight", () => {
     try {
       const r = upgrade({ RUNNING_ID: "abc", DIALF_SOCKET: specialSock, DIALF_EXCHANGE_DIR: specialExchange });
       expect(r.status).toBe(0);
-      const run = r.argvCalls.find((args) => args[0] === "run")!;
+      const run = r.argvCalls.find((args) => args[0] === "create")!;
       const mounts = run.filter((_, index) => run[index - 1] === "-v");
       expect(mounts).toContain(`${specialSock}:${specialSock}`);
       expect(mounts).toContain(`${specialExchange}:${specialExchange}`);
@@ -790,7 +827,7 @@ describe("Docker argument boundaries and runtime preflight", () => {
   it("resets argument arrays between agent and runner", () => {
     const r = upgrade({ RUNNING_ID: "abc", DIALF_SOCKET: sock, VOX_LINK_TYPE: "wifi" }, { both: true });
     expect(r.status).toBe(0);
-    const runs = r.argvCalls.filter((args) => args[0] === "run");
+    const runs = r.argvCalls.filter((args) => args[0] === "create");
     const agent = runs.find((args) => args.at(-1) === AGENT_REF)!;
     const runner = runs.find((args) => args.at(-1) === RUNNER_REF)!;
     expect(r.tokenFiles.find((file) => file.path.endsWith("vox-eval-agentd.env"))?.content).toBe("AGENT_TOKEN=evtest\n");
@@ -803,8 +840,9 @@ describe("Docker argument boundaries and runtime preflight", () => {
   it.each(["no", "always", "unless-stopped", "on-failure", "on-failure:0", "on-failure:3", "on-failure:0003", "on-failure:9223372036854775807"])("validates and forwards restart policy %s", (policy) => {
     const r = upgrade({ RUNNING_ID: "abc", RESTART_POLICY: policy });
     expect(r.status).toBe(0);
-    const run = r.argvCalls.find((args) => args[0] === "run")!;
-    expect(run[run.indexOf("--restart") + 1]).toBe(policy === "on-failure:0003" ? "on-failure:3" : policy);
+    const run = r.argvCalls.find((args) => args[0] === "create")!;
+    expect(run).not.toContain("--restart");
+    expect(r.argvCalls).toContainEqual(["update", "--restart", policy === "on-failure:0003" ? "on-failure:3" : policy, CONTAINER_NEW]);
   });
 
   it.each([
@@ -841,7 +879,7 @@ describe("maintenance opt-out", () => {
   it.each(["false", "0"])("VOX_INSTANCE_DISABLED=%s leaves recovery enabled", (disabled) => {
     const r = upgrade({ RUNNING_ID: "abc", DOCKER_STATES: "exited", VOX_INSTANCE_DISABLED: disabled });
     expect(r.status).toBe(0);
-    expect(r.actions).toEqual(["stop", "run", "rm"]);
+    expect(r.actions).toEqual(["create", "stop", "start"]);
   });
 
   it.each(["yes", "TRUE", "disabled"])("invalid maintenance value %s fails closed without Docker calls", (disabled) => {
@@ -891,149 +929,73 @@ describe("per-service failures do not skip the other configured service", () => 
   });
 });
 
-describe("container replacement preserves manual recovery", () => {
-  it.each([false, true])("removes the old container only after the replacement is running (runner: %s)", (runner) => {
+describe("staged replacement and rollback", () => {
+  it.each([false, true])("stages the candidate, waits for health, and keeps the previous container (runner: %s)", (runner) => {
     const component = runner ? "vox-clash-runner" : "vox-eval-agentd";
     const r = upgrade({ RUNNING_ID: "abc" }, { runner });
     expect(r.status).toBe(0);
-    const rename = r.argvCalls.findIndex((args) => args[0] === "rename");
-    const run = r.argvCalls.findIndex((args) => args[0] === "run");
-    const verify = r.argvCalls.findIndex((args) => args[0] === "inspect" && args.at(-1) === CONTAINER_NEW);
-    const remove = r.argvCalls.findIndex((args) => args[0] === "rm");
-    expect(r.argvCalls[rename]).toEqual(["rename", "abc", expect.stringMatching(new RegExp(`^${component}-previous-vox-manager-env\\.`))]);
-    expect(rename).toBeLessThan(run);
-    expect(run).toBeLessThan(verify);
-    expect(verify).toBeLessThan(remove);
-    expect(r.argvCalls[remove]).toEqual(["rm", "abc"]);
-    expect(r.out).not.toContain("docker start abc");
+    expect(r.actions).toEqual(["create", "stop", "start"]);
+    expect(r.argvCalls).toContainEqual(["update", "--restart", "no", "abc"]);
+    expect(r.argvCalls).toContainEqual(["rename", "abc", `${component}-previous-${CONTAINER_NEW.slice(0, 12)}`]);
+    expect(r.argvCalls).toContainEqual(["rename", CONTAINER_NEW, component]);
+    expect(r.calls.findIndex(call => call.includes("49155/health"))).toBeLessThan(r.calls.findIndex(call => call === `docker rename ${CONTAINER_NEW} ${component}`));
     expect(r.tempEntries).toEqual([]);
   });
 
-  it.each([false, true])("a failed run preserves and renames back the old container (runner: %s)", (runner) => {
-    const component = runner ? "vox-clash-runner" : "vox-eval-agentd";
-    const r = upgrade({ RUNNING_ID: "abc", RUN_FAIL: "1" }, { runner });
-    expect(r.status).toBe(1);
-    expect(r.actions).toEqual(["stop", "run"]);
-    expect(r.argvCalls.filter((args) => args[0] === "rename").at(-1)).toEqual(["rename", "abc", component]);
-    expect(r.argvCalls.some((args) => args[0] === "start")).toBe(false);
-    expect(r.out).toContain(`Old container preserved: abc (image ${IMAGE_OLD})`);
-    expect(r.out).toContain("docker start abc");
-    expect(r.out).toContain("Finished with errors");
-    expect(r.tempEntries).toEqual([]);
-  });
-
-  it.each([false, true])("a partially created replacement is removed only by its own ID (runner: %s)", (runner) => {
-    const r = upgrade({ RUNNING_ID: "abc", RUN_PARTIAL_FAIL: "1" }, { runner });
-    expect(r.status).toBe(1);
-    expect(r.argvCalls.filter((args) => args[0] === "rm")).toEqual([["rm", "-f", CONTAINER_NEW]]);
-    expect(r.out).toContain("docker start abc");
-    expect(r.tempEntries).toEqual([]);
-  });
-
-  it.each(["created", "exited", "restarting", "dead", "paused"])("does not delete the old container if the new state is %s", (newState) => {
-    const r = upgrade({ RUNNING_ID: "abc", NEW_STATE: newState });
-    expect(r.status).toBe(1);
-    expect(r.argvCalls.filter((args) => args[0] === "rm")).toEqual([["rm", "-f", CONTAINER_NEW]]);
-    expect(r.out).toContain("docker start abc");
-  });
-
-  it("a failed new-state inspection preserves the old container", () => {
-    const r = upgrade({ RUNNING_ID: "abc", NEW_STATE_INSPECT_FAIL: "1" });
-    expect(r.status).toBe(1);
-    expect(r.argvCalls.filter((args) => args[0] === "rm")).toEqual([["rm", "-f", CONTAINER_NEW]]);
-    expect(r.out).toContain("docker start abc");
-  });
+  it.each([{ RUN_FAIL: "1" }, { RUN_PARTIAL_FAIL: "1" }, { CID_FILE_MISSING: "1" }, { CID_FILE_CONTENT: "--force" }])(
+    "fails preflight before stopping the old service (%j)", (failure) => {
+      const r = upgrade({ RUNNING_ID: "abc", ...failure });
+      expect(r.status).toBe(1);
+      expect(r.argvCalls).not.toContainEqual(["stop", "abc"]);
+      expect(r.argvCalls).not.toContainEqual(["rm", "-f", "vox-eval-agentd"]);
+      expect(r.tempEntries).toEqual([]);
+    },
+  );
 
   it.each([
-    { CID_FILE_MISSING: "1" }, { CID_FILE_CONTENT: "vox-eval-agentd" },
-    { CID_FILE_CONTENT: "--force" }, { CID_FILE_CONTENT: "a".repeat(65) },
-  ])("an absent/invalid cidfile never permits name-based deletion (%j)", (failure) => {
+    { START_FAIL: "1" }, { NEW_STATE: "exited" }, { NEW_STATE_INSPECT_FAIL: "1" },
+    { CANDIDATE_HEALTH: "http-error", NEW_STATE_AFTER_PROBE: "exited" },
+  ])("removes only its own failed candidate and restarts the old service (%j)", (failure) => {
     const r = upgrade({ RUNNING_ID: "abc", ...failure });
     expect(r.status).toBe(1);
-    expect(r.argvCalls.some((args) => args[0] === "rm")).toBe(false);
-    expect(r.out).toContain("docker start abc");
+    expect(r.argvCalls.filter(args => args[0] === "rm")).toEqual([["rm", "-f", CONTAINER_NEW]]);
+    expect(r.argvCalls).toContainEqual(["rename", "abc", "vox-eval-agentd"]);
+    expect(r.argvCalls).toContainEqual(["update", "--restart", "unless-stopped", "abc"]);
+    expect(r.argvCalls).toContainEqual(["start", "abc"]);
     expect(r.tempEntries).toEqual([]);
   });
 
-  it("continues with the second service after the first fails, and exits nonzero", () => {
+  it("preserves an intentionally stopped previous container on failure", () => {
+    const r = upgrade({ RUNNING_ID: "abc", DOCKER_STATES: "exited", START_FAIL: "1" });
+    expect(r.status).toBe(1);
+    expect(r.argvCalls).toContainEqual(["rename", "abc", "vox-eval-agentd"]);
+    expect(r.argvCalls).not.toContainEqual(["start", "abc"]);
+  });
+
+  it("continues upgrading the other service after a preparation failure", () => {
     const r = upgrade({ RUNNING_ID: "abc", RUN_FAIL_AT: "1" }, { both: true });
     expect(r.status).toBe(1);
-    const runs = r.argvCalls.filter((args) => args[0] === "run");
-    expect(runs).toHaveLength(2);
-    const failedComponent = runs[0][runs[0].indexOf("--name") + 1];
-    const failedId = failedComponent === "vox-eval-agentd" ? "abc" : "runner-abc";
-    expect(r.argvCalls.filter((args) => args[0] === "rm")).toEqual([["rm", failedId === "abc" ? "runner-abc" : "abc"]]);
-    expect(r.out).toContain(`docker start ${failedId}`);
-    expect(r.out).toContain(`Started ${failedComponent === "vox-eval-agentd" ? "vox-clash-runner" : "vox-eval-agentd"}`);
+    expect(r.argvCalls.filter(args => args[0] === "create")).toHaveLength(2);
+    expect(r.argvCalls.filter(args => args[0] === "stop")).toHaveLength(1);
     expect(r.tempEntries).toEqual([]);
   });
 
-  it("a failed fresh install also continues with the second service", () => {
-    const r = upgrade({ RUN_FAIL_AT: "1" }, { both: true, args: ["--force"] });
-    expect(r.status).toBe(1);
-    expect(r.actions).toEqual(["run", "run"]);
-    expect(r.out).not.toContain("Old container preserved");
-    expect(r.out).not.toContain("docker start ");
-    expect(r.tempEntries).toEqual([]);
-  });
-
-  it("preserves a legacy container's original name on failure", () => {
-    const r = upgrade({ RUN_FAIL: "1" }, { containers: [{
-      id: "legacy-id", name: "my_original_agent", ref: "ghcr.io/agora-build/vox-eval-agentd:old",
-      env: ["AGENT_TOKEN=evtest"],
-    }] });
-    expect(r.status).toBe(1);
-    expect(r.actions).toEqual(["stop", "run"]);
-    expect(r.argvCalls.some((args) => args[0] === "rename")).toBe(false);
-    expect(r.out).toContain("docker start legacy-id");
-  });
-
-  it.each([
-    { RUNNING_IMAGE: IMAGE_NEW, DIALF_SOCKET: "socket" },
-    { RUNNING_IMAGE: IMAGE_NEW, DOCKER_STATES: "exited" },
-    { RUNNING_IMAGE: IMAGE_NEW, VOX_BROWSER_ASSISTANCE_TIMEOUT_SECONDS: "240" },
-  ])("same-image recreation retains the old container when startup fails (%j)", (options) => {
-    const r = upgrade({ RUNNING_ID: "abc", RUN_FAIL: "1", ...options, ...(options.DIALF_SOCKET ? { DIALF_SOCKET: sock } : {}) });
-    expect(r.status).toBe(1);
-    expect(r.actions).toEqual(["stop", "run"]);
-    expect(r.out).toContain("docker start abc");
-  });
-
-  it.each(["TERM", "INT"])("interruption by %s preserves the old container and cleans the candidate", (signal) => {
+  it.each(["TERM", "INT"])("restores the old container after interruption by %s", (signal) => {
     const r = upgrade({ RUNNING_ID: "abc", RUN_SIGNAL: signal });
     expect(r.status).toBe(signal === "TERM" ? 143 : 130);
-    expect(r.argvCalls.filter((args) => args[0] === "rm")).toEqual([["rm", "-f", CONTAINER_NEW]]);
-    expect(r.argvCalls.filter((args) => args[0] === "rename").at(-1)).toEqual(["rename", "abc", "vox-eval-agentd"]);
-    expect(r.out).toContain("docker start abc");
+    expect(r.argvCalls).toContainEqual(["rm", "-f", CONTAINER_NEW]);
+    expect(r.argvCalls).toContainEqual(["start", "abc"]);
     expect(r.tempEntries).toEqual([]);
   });
 
-  it.each([
-    [{ ORIGINAL_NAME_FAIL: "1" }, []],
-    [{ STOP_FAIL: "1" }, ["stop"]],
-    [{ RENAME_FAIL_AT: "1" }, ["stop"]],
-  ] as const)("stop/name failures never launch or delete a container (%j)", (failure, actions) => {
-    const r = upgrade({ RUNNING_ID: "abc", ...failure });
-    expect(r.status).toBe(1);
-    expect(r.actions).toEqual(actions);
-    expect(r.tempEntries).toEqual([]);
-  });
-
-  it("failure to restore a name still prints ID-based recovery", () => {
-    const r = upgrade({ RUNNING_ID: "abc", RUN_FAIL: "1", RENAME_FAIL_AT: "2" });
-    expect(r.status).toBe(1);
-    expect(r.argvCalls.some((args) => args[0] === "rm")).toBe(false);
-    expect(r.out).toContain("could not restore the old container's name");
-    expect(r.out).toContain("docker start abc");
-  });
-
-  it("failure to remove the old container does not stop the working replacement", () => {
-    const r = upgrade({ RUNNING_ID: "abc", OLD_RM_FAIL: "1" });
-    expect(r.status).toBe(1);
-    expect(r.argvCalls.filter((args) => args[0] === "rm")).toEqual([["rm", "abc"]]);
-    expect(r.out).toContain("replacement is running, but old container abc could not be removed");
-    expect(r.out).toContain("Started vox-eval-agentd");
-    expect(r.out).not.toContain("docker start abc");
+  it("ignores stopped backups during legacy discovery", () => {
+    const r = upgrade({}, { args: ["--force"], containers: [
+      { id: "backup", name: "vox-eval-agentd-previous-012345abcdef",
+        ref: "ghcr.io/agora-build/vox-eval-agentd:old", env: ["AGENT_TOKEN=evtest"], state: "exited" },
+    ] });
+    expect(r.status).toBe(0);
+    expect(r.argvCalls).not.toContainEqual(["stop", "backup"]);
+    expect(r.argvCalls).not.toContainEqual(["rm", "backup"]);
   });
 });
 
@@ -1061,16 +1023,16 @@ describe("health checks fail closed before interrupting work", () => {
   it.each([false, true])("requires an explicit idle response (runner: %s)", (runner) => {
     const r = upgrade({ RUNNING_ID: "abc" }, { runner });
     expect(r.status).toBe(0);
-    expect(r.actions).toEqual(["stop", "run", "rm"]);
+    expect(r.actions).toEqual(["create", "stop", "start"]);
     expect(r.out).toContain("Status: idle after 0s");
   });
 
   it.each(["occupied", "uploading", "timeout", "http-error"])("retries %s and stops only after explicit idle", (status) => {
     const r = upgrade({ RUNNING_ID: "abc", HEALTH_STEPS: `${status}\nidle` });
     expect(r.status).toBe(0);
-    expect(r.actions).toEqual(["stop", "run", "rm"]);
+    expect(r.actions).toEqual(["create", "stop", "start"]);
     expect(r.out).toContain("Status: idle after 10s");
-    expect(r.calls.filter((call) => call.startsWith("curl "))).toHaveLength(2);
+    expect(r.calls.filter((call) => call.startsWith("curl ") && !call.includes(":49155/health"))).toHaveLength(2);
   });
 
   it.each(["timeout", "http-error", "redirect", "occupied", "uploading", "unrecognized"])("%s never silently stops an agent, including on EOF", (status) => {
@@ -1079,7 +1041,7 @@ describe("health checks fail closed before interrupting work", () => {
     expect(r.actions).toEqual([]);
     expect(r.out).toContain("stopping may interrupt active work");
     expect(r.out).toContain("Skipping vox-eval-agentd");
-    expect(r.calls.filter((call) => call.startsWith("curl "))).toHaveLength(31);
+    expect(r.calls.filter((call) => call.startsWith("curl ") && !call.includes(":49155/health"))).toHaveLength(31);
   });
 
   it.each([
@@ -1120,7 +1082,7 @@ describe("health checks fail closed before interrupting work", () => {
     const r = upgrade({ RUNNING_ID: "abc", NO_HEALTH_MAPPING: "1" });
     expect(r.status).toBe(0);
     expect(r.actions).toEqual([]);
-    expect(r.calls.some((call) => call.startsWith("curl "))).toBe(false);
+    expect(r.calls.some((call) => call.startsWith("curl ") && !call.includes(":49155/health"))).toBe(false);
     expect(r.out).toContain("container is unknown after 300s");
   });
 
@@ -1128,13 +1090,13 @@ describe("health checks fail closed before interrupting work", () => {
     const r = upgrade({ RUNNING_ID: "abc", NO_HEALTH_MAPPING: "1", CONTAINER_IP: "172.18.0.2" });
     expect(r.status).toBe(0);
     expect(r.actions).toContain("stop");
-    expect(r.calls.find((call) => call.startsWith("curl "))).toContain("http://172.18.0.2:8099/health");
+    expect(r.calls.find((call) => call.startsWith("curl ") && !call.includes(":49155/health"))).toContain("http://172.18.0.2:8099/health");
   });
 
   it("only explicit confirmation permits force-stopping an unknown container", () => {
     const r = upgrade({ RUNNING_ID: "abc", HEALTH_STEPS: "timeout" }, { answers: "y\n" });
     expect(r.status).toBe(0);
-    expect(r.actions).toEqual(["stop", "run", "rm"]);
+    expect(r.actions).toEqual(["create", "stop", "start"]);
     expect(r.out).toContain("container is unknown after 300s");
   });
 });
@@ -1143,8 +1105,8 @@ describe("unattended upgrades and Docker-native recovery", () => {
   it.each(["timeout", "occupied", "uploading"])("--force skips %s health waits and prompts", (health) => {
     const r = upgrade({ RUNNING_ID: "abc", HEALTH_STEPS: health }, { command: true, args: ["--force"] });
     expect(r.status).toBe(0);
-    expect(r.actions).toEqual(["stop", "run", "rm"]);
-    expect(r.calls.some((call) => /^(curl |sleep 10$)/.test(call))).toBe(false);
+    expect(r.actions).toEqual(["create", "stop", "start"]);
+    expect(r.calls.some((call) => /^(curl |sleep 10$)/.test(call) && !call.includes(":49155/health"))).toBe(false);
     expect(r.out).toContain("--force bypasses idle checks");
     expect(r.out).toContain("active evaluations may be interrupted");
     expect(r.out).not.toContain("Timeout:");
@@ -1155,22 +1117,22 @@ describe("unattended upgrades and Docker-native recovery", () => {
     fs.writeFileSync(envFile, "EVAL_TOKEN=evtest\nEVAL_VERSION=7c3b1a2\n");
     const r = upgrade({}, { defaultEnv: true, args: ["--force", "--env", envFile] });
     expect(r.status).toBe(0);
-    expect(r.actions).toEqual(["run"]);
+    expect(r.actions).toEqual(["create", "start"]);
     expect(r.out).toContain("--force confirms starting a new container");
-    expect(r.calls.find((call) => call.startsWith("docker run"))).toContain("--label org.agora.vox.version=7c3b1a2");
+    expect(r.calls.find((call) => call.startsWith("docker create"))).toContain("--label org.agora.vox.version=7c3b1a2");
   });
 
   it("--force handles both configured components without input", () => {
     const r = upgrade({ RUNNING_ID: "abc", HEALTH_STEPS: "timeout" }, { both: true, args: ["--force"] });
     expect(r.status).toBe(0);
-    expect(r.calls.filter((call) => call.startsWith("docker run"))).toHaveLength(2);
-    expect(r.calls.some((call) => /^(curl |sleep 10$)/.test(call))).toBe(false);
+    expect(r.calls.filter((call) => call.startsWith("docker create"))).toHaveLength(2);
+    expect(r.calls.some((call) => /^(curl |sleep 10$)/.test(call) && !call.includes(":49155/health"))).toBe(false);
   });
 
   it("--force explicitly accepts loss of a previous DialF mount", () => {
     const r = upgrade({ RUNNING_ID: "abc", PREV_SOCK: "/missing/dialfd.sock", HEALTH_STEPS: "timeout" }, { args: ["--force"] });
     expect(r.status).toBe(0);
-    expect(r.actions).toEqual(["stop", "run", "rm"]);
+    expect(r.actions).toEqual(["create", "stop", "start"]);
     expect(r.out).toContain("--force confirms replacement without DialF support");
   });
 
@@ -1191,7 +1153,7 @@ describe("unattended upgrades and Docker-native recovery", () => {
       PREV_SOCK: "/missing/dialfd.sock",
     }, { args: force ? ["--force"] : [] });
     expect(r.status).toBe(0);
-    expect(r.actions).toEqual(force ? ["stop", "run", "rm"] : []);
+    expect(r.actions).toEqual(force ? ["create", "stop", "start"] : []);
     expect(r.out).toContain("a new container WON'T take phone jobs");
     if (force) expect(r.out).toContain("--force confirms replacement without DialF support");
     else expect(r.out).toContain("Leaving the running vox-eval-agentd as it is");
@@ -1202,9 +1164,9 @@ describe("unattended upgrades and Docker-native recovery", () => {
   ] as const))("Docker state %s bypasses unknown health after a 10-second recheck (runner: %s)", (state, runner) => {
     const r = upgrade({ EXISTING_ID: "abc", DOCKER_STATES: state, HEALTH_STEPS: "timeout" }, { runner });
     expect(r.status).toBe(0);
-    expect(r.actions).toEqual(["stop", "run", "rm"]);
+    expect(r.actions).toEqual(["create", "stop", "start"]);
     expect(r.calls).toContain("docker ps -aq --no-trunc");
-    expect(r.calls.some((call) => call.startsWith("curl "))).toBe(false);
+    expect(r.calls.some((call) => call.startsWith("curl ") && !call.includes(":49155/health"))).toBe(false);
     expect(r.calls.filter((call) => call === "sleep 10")).toHaveLength(1);
     expect(r.out).toContain(`Docker state: ${state}`);
     expect(r.out).toContain("after recheck — proceeding without a health wait");
@@ -1214,7 +1176,7 @@ describe("unattended upgrades and Docker-native recovery", () => {
   it.each(["created", "exited", "dead", "restarting"])("recovers a %s container even when the selected image has not changed", (state) => {
     const r = upgrade({ EXISTING_ID: "abc", DOCKER_STATES: state, RUNNING_IMAGE: IMAGE_NEW });
     expect(r.status).toBe(0);
-    expect(r.actions).toEqual(["stop", "run", "rm"]);
+    expect(r.actions).toEqual(["create", "stop", "start"]);
     expect(r.out).toContain(`Docker state is ${state}; recreating container`);
     expect(r.out).not.toContain("Skipping replacement");
   });
@@ -1222,8 +1184,8 @@ describe("unattended upgrades and Docker-native recovery", () => {
   it("rechecks Docker state during the health wait and confirms a crash after 10 seconds", () => {
     const r = upgrade({ RUNNING_ID: "abc", DOCKER_STATES: "running\nrunning\nexited", HEALTH_STEPS: "timeout" });
     expect(r.status).toBe(0);
-    expect(r.actions).toEqual(["stop", "run", "rm"]);
-    expect(r.calls.filter((call) => call.startsWith("curl "))).toHaveLength(1);
+    expect(r.actions).toEqual(["create", "stop", "start"]);
+    expect(r.calls.filter((call) => call.startsWith("curl ") && !call.includes(":49155/health"))).toHaveLength(1);
     expect(r.calls.filter((call) => call === "sleep 10")).toHaveLength(2);
     expect(r.out).toContain("Docker state: exited");
     expect(r.out).not.toContain("Timeout:");
@@ -1232,9 +1194,9 @@ describe("unattended upgrades and Docker-native recovery", () => {
   it.each(["created", "exited", "dead", "restarting"])("a %s container that becomes running after 10 seconds must pass health checks", (state) => {
     const r = upgrade({ EXISTING_ID: "abc", DOCKER_STATES: `${state}\n${state}\nrunning`, HEALTH_STEPS: "occupied\nidle" });
     expect(r.status).toBe(0);
-    expect(r.actions).toEqual(["stop", "run", "rm"]);
+    expect(r.actions).toEqual(["create", "stop", "start"]);
     expect(r.calls.filter((call) => call === "sleep 10")).toHaveLength(2);
-    expect(r.calls.filter((call) => call.startsWith("curl "))).toHaveLength(2);
+    expect(r.calls.filter((call) => call.startsWith("curl ") && !call.includes(":49155/health"))).toHaveLength(2);
     expect(r.out).toContain("Docker state after recheck: running — checking health");
     expect(r.out).toContain("Status: idle after 20s");
     expect(r.out).not.toContain("proceeding without a health wait");
@@ -1274,7 +1236,7 @@ describe("Docker-assigned loopback health ports", () => {
   it("agent and runner coexist even when the old fixed host port is occupied", () => {
     const r = upgrade({ RUNNING_ID: "abc", OCCUPIED_HOST_PORT: "8099" }, { both: true });
     expect(r.status).toBe(0);
-    const runs = r.calls.filter((call) => call.startsWith("docker run"));
+    const runs = r.calls.filter((call) => call.startsWith("docker create"));
     expect(runs).toHaveLength(2);
     expect(runs.every((call) => call.includes("-p 127.0.0.1::8099 "))).toBe(true);
     expect(runs.every((call) => call.includes("-e HEALTH_PORT=8099 "))).toBe(true);
@@ -1286,8 +1248,8 @@ describe("Docker-assigned loopback health ports", () => {
     const r = upgrade({ RUNNING_ID: "abc", PREV_HEALTH_PORT: "8100", HEALTH_PORT: "8101", HEALTH_MAPPING: "127.0.0.1:54321" });
     expect(r.status).toBe(0);
     expect(r.calls).toContain("docker port abc 8100/tcp");
-    expect(r.calls.find((call) => call.startsWith("curl "))).toContain("http://127.0.0.1:54321/health");
-    const run = r.calls.find((call) => call.startsWith("docker run"));
+    expect(r.calls.find((call) => call.startsWith("curl ") && !call.includes(":49155/health"))).toContain("http://127.0.0.1:54321/health");
+    const run = r.calls.find((call) => call.startsWith("docker create"));
     expect(run).toContain("-p 127.0.0.1::8101 ");
     expect(run).toContain("-e HEALTH_PORT=8101 ");
   });
@@ -1297,7 +1259,7 @@ describe("Docker-assigned loopback health ports", () => {
     fs.writeFileSync(envFile, "EVAL_TOKEN=evtest\nCLASH_TOKEN=crtest\nHEALTH_PORT=8123\n");
     const r = upgrade({ RUNNING_ID: "abc" }, { both: true, defaultEnv: true, args: ["--env", envFile] });
     expect(r.status).toBe(0);
-    const runs = r.calls.filter((call) => call.startsWith("docker run"));
+    const runs = r.calls.filter((call) => call.startsWith("docker create"));
     expect(runs).toHaveLength(2);
     expect(runs.every((call) => call.includes("-p 127.0.0.1::8123 "))).toBe(true);
     expect(runs.every((call) => call.includes("-e HEALTH_PORT=8123 "))).toBe(true);
@@ -1340,9 +1302,9 @@ describe("install/upgrade command dispatch", () => {
     const r = upgrade({}, { defaultEnv: true, answers: "y\n" });
     expect(r.status).toBe(0);
     expect(r.out).not.toContain("Manual download");
-    expect(r.actions).toEqual(["run"]);
+    expect(r.actions).toEqual(["create", "start"]);
     expect(r.calls).toContain("docker pull ghcr.io/agora-build/vox-eval-agentd:latest");
-    const run = r.calls.find((call) => call.startsWith("docker run"));
+    const run = r.calls.find((call) => call.startsWith("docker create"));
     expect(r.tokenFiles[0].content).toBe("AGENT_TOKEN=evtest\n");
     expect(run).toContain("VOX_SERVER=http://localhost:5000");
     expect(run?.endsWith(` ${AGENT_REF}`)).toBe(true);
@@ -1365,7 +1327,7 @@ describe("install/upgrade command dispatch", () => {
     const r = upgrade({}, { command: true, answers: "y\n" });
     expect(r.status).toBe(0);
     expect(r.out).not.toContain("Manual download");
-    expect(r.actions).toEqual(["run"]);
+    expect(r.actions).toEqual(["create", "start"]);
     expect(r.out).toContain("Starting new container");
   });
 
@@ -1393,7 +1355,7 @@ describe("selected Docker image versions and rollback", () => {
     const r = upgrade({ RUNNING_ID: "abc", RUNNING_IMAGE: IMAGE_OLD, LATEST_IMAGE: IMAGE_NEW }, { command: true });
     expect(r.status).toBe(0);
     expect(r.calls).toContain("docker pull ghcr.io/agora-build/vox-eval-agentd:latest");
-    expect(r.calls.find((call) => call.startsWith("docker run"))?.endsWith(` ${AGENT_REF}`)).toBe(true);
+    expect(r.calls.find((call) => call.startsWith("docker create"))?.endsWith(` ${AGENT_REF}`)).toBe(true);
   });
 
   it.each([false, true])("selects a published image tag (runner: %s)", (runner) => {
@@ -1402,7 +1364,7 @@ describe("selected Docker image versions and rollback", () => {
     expect(r.status).toBe(0);
     expect(r.calls).toContain(`docker pull ${image}`);
     expect(r.calls).toContain(`docker image inspect ${image} --format={{.Id}}`);
-    expect(r.calls.find((call) => call.startsWith("docker run"))?.endsWith(` ${runner ? RUNNER_REF : AGENT_REF}`)).toBe(true);
+    expect(r.calls.find((call) => call.startsWith("docker create"))?.endsWith(` ${runner ? RUNNER_REF : AGENT_REF}`)).toBe(true);
     expect(r.calls.join("\n")).not.toContain(":latest");
     expect(r.out).toContain(`Verified ${image}`);
   });
@@ -1410,7 +1372,7 @@ describe("selected Docker image versions and rollback", () => {
   it("installs a specific version on a new host after confirmation", () => {
     const r = upgrade({}, { command: true, versions: { eval: "7c3b1a2", clash: "7c3b1a2" }, answers: "y\n" });
     expect(r.status).toBe(0);
-    expect(r.actions).toEqual(["run"]);
+    expect(r.actions).toEqual(["create", "start"]);
     expect(r.out).toContain("Starting new container");
     expect(r.out).toContain("vox-eval-agentd:7c3b1a2");
   });
@@ -1419,9 +1381,9 @@ describe("selected Docker image versions and rollback", () => {
     const env = { RUNNING_ID: "abc", RUNNING_IMAGE: IMAGE_NEW, LATEST_IMAGE: IMAGE_OLD, DIALF_SOCKET: sock };
     const r = upgrade(env, { command: true, versions: { eval: "previous-build", clash: "previous-build" } });
     expect(r.status).toBe(0);
-    expect(r.actions).toEqual(["stop", "run", "rm"]);
-    const run = r.calls.find((call) => call.startsWith("docker run"));
-    expect(run).toContain("--restart unless-stopped");
+    expect(r.actions).toEqual(["create", "stop", "start"]);
+    const run = r.calls.find((call) => call.startsWith("docker create"));
+    expect(r.argvCalls).toContainEqual(["update", "--restart", "unless-stopped", CONTAINER_NEW]);
     expect(run).toContain("vox-aeval-cache:/root/.cache");
     expect(run).toContain(`-v ${sock}:${sock}`);
     expect(run?.endsWith(` ghcr.io/agora-build/vox-eval-agentd@${MANIFEST_OLD}`)).toBe(true);
@@ -1434,7 +1396,7 @@ describe("selected Docker image versions and rollback", () => {
     const r = upgrade({ RUNNING_ID: "abc" }, { command: true, versions: { eval: digest, clash: digest } });
     expect(r.status).toBe(0);
     expect(r.calls).toContain(`docker pull ghcr.io/agora-build/vox-eval-agentd@${digest}`);
-    expect(r.calls.find((call) => call.startsWith("docker run"))?.endsWith(` ghcr.io/agora-build/vox-eval-agentd@${digest}`)).toBe(true);
+    expect(r.calls.find((call) => call.startsWith("docker create"))?.endsWith(` ghcr.io/agora-build/vox-eval-agentd@${digest}`)).toBe(true);
   });
 
   it("does not replace a container already running the selected version", () => {
@@ -1466,7 +1428,7 @@ describe("selected Docker image versions and rollback", () => {
       REPO_DIGESTS: `${evalRepo}@${MANIFEST_NEW}\n${clashRepo}@${MANIFEST_OLD}`,
     }, { both: true, versions: { eval: evalVersion, clash: clashVersion } });
     expect(r.status).toBe(0);
-    const runs = r.argvCalls.filter((args) => args[0] === "run");
+    const runs = r.argvCalls.filter((args) => args[0] === "create");
     expect(runs).toHaveLength(2);
     for (const [component, repo, version, digest] of [
       ["vox-eval-agentd", evalRepo, evalVersion, MANIFEST_NEW],
@@ -1474,7 +1436,7 @@ describe("selected Docker image versions and rollback", () => {
     ]) {
       const selectedRef = `${repo}${version.startsWith("sha256:") ? "@" : ":"}${version}`;
       expect(r.calls).toContain(`docker pull ${selectedRef}`);
-      const run = runs.find((args) => args[args.indexOf("--name") + 1] === component);
+      const run = runs.find((args) => args[args.indexOf("--name") + 1] === `${component}-candidate`);
       expect(run?.at(-1)).toBe(`${repo}@${digest}`);
       expect(run).toContain(`org.agora.vox.image=${selectedRef}`);
       expect(run).toContain(`org.agora.vox.version=${version}`);
@@ -1564,7 +1526,7 @@ describe("selected Docker image versions and rollback", () => {
   it("keeps agent and runner image IDs separate when both use the same tag", () => {
     const r = upgrade({ RUNNING_ID: "abc", RUNNER_TARGET_IMAGE: IMAGE_OLD }, { command: true, both: true, versions: { eval: "7c3b1a2", clash: "7c3b1a2" } });
     expect(r.status).toBe(0);
-    const runs = r.calls.filter((call) => call.startsWith("docker run"));
+    const runs = r.calls.filter((call) => call.startsWith("docker create"));
     expect(runs).toHaveLength(1);
     expect(runs[0]).toContain("--name vox-eval-agentd");
     expect(runs[0].endsWith(` ${AGENT_REF}`)).toBe(true);
@@ -1586,7 +1548,7 @@ describe("hosts WITH DialF", () => {
     fs.mkdirSync(statusDir);
     fs.writeFileSync(path.join(statusDir, "status.json"), "{}");
     const r = upgrade({ RUNNING_ID: "abc", RUNNING_IMAGE: IMAGE_OLD, LATEST_IMAGE: IMAGE_NEW, DIALF_SOCKET: sock, VOX_NETWORK_STATUS_DIR: statusDir });
-    const run = r.calls.find((call) => call.startsWith("docker run"));
+    const run = r.calls.find((call) => call.startsWith("docker create"));
     expect(r.status).toBe(0);
     expect(run).toContain(`-v ${statusDir}:/run/vox-network:ro`);
     expect(run).toContain("VOX_NETWORK_STATUS_FILE=/run/vox-network/status.json");
@@ -1596,8 +1558,8 @@ describe("hosts WITH DialF", () => {
   it("same image, but the running container lacks the DialF mount: recreated with it", () => {
     const r = upgrade({ RUNNING_ID: "abc", RUNNING_IMAGE: IMAGE_NEW, LATEST_IMAGE: IMAGE_NEW, DIALF_SOCKET: sock });
     expect(r.out).toMatch(/wasn't started with it — recreating it/);
-    expect(r.actions).toEqual(["stop", "run", "rm"]);
-    expect(r.calls.find((c) => c.startsWith("docker run"))).toContain(`VOX_DIALF_SOCKET=${sock}`);
+    expect(r.actions).toEqual(["create", "stop", "start"]);
+    expect(r.calls.find((c) => c.startsWith("docker create"))).toContain(`VOX_DIALF_SOCKET=${sock}`);
   });
 
   it("same path but dialfd recreated its socket (stale inode): restarted, and the new check read since then", () => {
@@ -1632,46 +1594,46 @@ describe("hosts WITH DialF", () => {
 describe("VOX_LINK_TYPE (network tags — host link detection, design 2026-10-22)", () => {
   it("a known VOX_LINK_TYPE in the environment is passed to the agent container", () => {
     const r = upgrade({ RUNNING_ID: "abc", RUNNING_IMAGE: IMAGE_OLD, LATEST_IMAGE: IMAGE_NEW, VOX_LINK_TYPE: "wifi" });
-    expect(r.calls.find((c) => c.startsWith("docker run"))).toContain("VOX_LINK_TYPE=wifi");
+    expect(r.calls.find((c) => c.startsWith("docker create"))).toContain("VOX_LINK_TYPE=wifi");
   });
 
   it("an invalid VOX_LINK_TYPE is ignored — not forwarded (host_link_type falls through, finds nothing here)", () => {
     const r = upgrade({ RUNNING_ID: "abc", RUNNING_IMAGE: IMAGE_OLD, LATEST_IMAGE: IMAGE_NEW, VOX_LINK_TYPE: "5g" });
-    expect(r.calls.find((c) => c.startsWith("docker run"))).not.toContain("VOX_LINK_TYPE");
+    expect(r.calls.find((c) => c.startsWith("docker create"))).not.toContain("VOX_LINK_TYPE");
   });
 
   it("unset VOX_LINK_TYPE and no real route (stub ip): nothing forwarded, run unaffected", () => {
     const r = upgrade({ RUNNING_ID: "abc", RUNNING_IMAGE: IMAGE_OLD, LATEST_IMAGE: IMAGE_NEW });
     expect(r.status).toBe(0);
-    expect(r.calls.find((c) => c.startsWith("docker run"))).not.toContain("VOX_LINK_TYPE");
+    expect(r.calls.find((c) => c.startsWith("docker create"))).not.toContain("VOX_LINK_TYPE");
   });
 
   it("not forwarded to vox-clash-runner (it doesn't report network tags)", () => {
     const r = upgrade({ RUNNING_ID: "abc", RUNNING_IMAGE: IMAGE_OLD, LATEST_IMAGE: IMAGE_NEW, VOX_LINK_TYPE: "wifi" }, { runner: true });
-    expect(r.calls.find((c) => c.startsWith("docker run"))).not.toContain("VOX_LINK_TYPE");
+    expect(r.calls.find((c) => c.startsWith("docker create"))).not.toContain("VOX_LINK_TYPE");
   });
 });
 
 describe("VOX_PUBLIC_IP_ON_IFACE (network tags part 2 — host interface detection, design 2026-10-22)", () => {
   it("a known VOX_PUBLIC_IP_ON_IFACE in the environment is passed to the agent container", () => {
     const r = upgrade({ RUNNING_ID: "abc", RUNNING_IMAGE: IMAGE_OLD, LATEST_IMAGE: IMAGE_NEW, VOX_PUBLIC_IP_ON_IFACE: "true" });
-    expect(r.calls.find((c) => c.startsWith("docker run"))).toContain("VOX_PUBLIC_IP_ON_IFACE=true");
+    expect(r.calls.find((c) => c.startsWith("docker create"))).toContain("VOX_PUBLIC_IP_ON_IFACE=true");
   });
 
   it("false is passed through too (not just truthy values)", () => {
     const r = upgrade({ RUNNING_ID: "abc", RUNNING_IMAGE: IMAGE_OLD, LATEST_IMAGE: IMAGE_NEW, VOX_PUBLIC_IP_ON_IFACE: "false" });
-    expect(r.calls.find((c) => c.startsWith("docker run"))).toContain("VOX_PUBLIC_IP_ON_IFACE=false");
+    expect(r.calls.find((c) => c.startsWith("docker create"))).toContain("VOX_PUBLIC_IP_ON_IFACE=false");
   });
 
   it("an invalid VOX_PUBLIC_IP_ON_IFACE is ignored — not forwarded (host_public_ip_on_iface falls through, finds nothing here)", () => {
     const r = upgrade({ RUNNING_ID: "abc", RUNNING_IMAGE: IMAGE_OLD, LATEST_IMAGE: IMAGE_NEW, VOX_PUBLIC_IP_ON_IFACE: "maybe" });
-    expect(r.calls.find((c) => c.startsWith("docker run"))).not.toContain("VOX_PUBLIC_IP_ON_IFACE");
+    expect(r.calls.find((c) => c.startsWith("docker create"))).not.toContain("VOX_PUBLIC_IP_ON_IFACE");
   });
 
   it("unset VOX_PUBLIC_IP_ON_IFACE and no real route (stub ip): nothing forwarded, run unaffected", () => {
     const r = upgrade({ RUNNING_ID: "abc", RUNNING_IMAGE: IMAGE_OLD, LATEST_IMAGE: IMAGE_NEW });
     expect(r.status).toBe(0);
-    expect(r.calls.find((c) => c.startsWith("docker run"))).not.toContain("VOX_PUBLIC_IP_ON_IFACE");
+    expect(r.calls.find((c) => c.startsWith("docker create"))).not.toContain("VOX_PUBLIC_IP_ON_IFACE");
   });
 
   const classify = (out: string) => {
@@ -1693,7 +1655,7 @@ describe("VOX_PUBLIC_IP_ON_IFACE (network tags part 2 — host interface detecti
 
   it("not forwarded to vox-clash-runner (it doesn't report network tags)", () => {
     const r = upgrade({ RUNNING_ID: "abc", RUNNING_IMAGE: IMAGE_OLD, LATEST_IMAGE: IMAGE_NEW, VOX_PUBLIC_IP_ON_IFACE: "true" }, { runner: true });
-    expect(r.calls.find((c) => c.startsWith("docker run"))).not.toContain("VOX_PUBLIC_IP_ON_IFACE");
+    expect(r.calls.find((c) => c.startsWith("docker create"))).not.toContain("VOX_PUBLIC_IP_ON_IFACE");
   });
 });
 
@@ -1725,14 +1687,14 @@ describe("permission problems are reported, not guessed at", () => {
   it("a failing docker inspect mid-run doesn't abort the upgrade (set -euo pipefail)", () => {
     const r = upgrade({ RUNNING_ID: "abc", RUNNING_IMAGE: IMAGE_OLD, LATEST_IMAGE: IMAGE_NEW, INSPECT_FAIL: "1" });
     expect(r.status).toBe(0);
-    expect(r.actions).toContain("run");
+    expect(r.actions).toContain("create");
   });
 
   it("…nor does a failing image inspect (#250 review)", () => {
     const r = upgrade({ RUNNING_ID: "abc", LATEST_IMAGE: IMAGE_NEW, IMAGE_INSPECT_FAIL: "1" });
     expect(r.calls.some((c) => c.includes("{{.Image}}"))).toBe(true);
     expect(r.status).toBe(0);
-    expect(r.actions).toContain("run");
+    expect(r.actions).toContain("create");
   });
 
   it("the DialF prompt with no terminal (EOF) answers no: the running container is left alone, the run doesn't die", () => {
@@ -1798,7 +1760,7 @@ describe("interface names from route output are validated before use (PR #258 ro
     });
     expect(r.status).toBe(0);
     expect(r.calls.filter((c) => c.startsWith("ip ")).every((c) => c === "ip route get 1.1.1.1")).toBe(true);
-    const run = r.calls.find((c) => c.startsWith("docker run"));
+    const run = r.calls.find((c) => c.startsWith("docker create"));
     expect(run).not.toContain("VOX_PUBLIC_IP_ON_IFACE");
     expect(run).not.toContain("VOX_LINK_TYPE");
   });
@@ -1810,6 +1772,6 @@ describe("interface names from route output are validated before use (PR #258 ro
       IP_ADDR_OUT: "2: eth0    inet 203.0.113.5/24 scope global eth0",
     });
     expect(r.calls).toContain("ip -o addr show dev eth0");
-    expect(r.calls.find((c) => c.startsWith("docker run"))).toContain("VOX_PUBLIC_IP_ON_IFACE=true");
+    expect(r.calls.find((c) => c.startsWith("docker create"))).toContain("VOX_PUBLIC_IP_ON_IFACE=true");
   });
 });

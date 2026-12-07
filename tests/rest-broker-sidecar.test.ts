@@ -38,7 +38,8 @@ describe("assertSafeTarget (SSRF guard)", () => {
 describe("createRestBrokerServer /health", () => {
   it("answers GET /health 200 without auth (deploy healthcheck)", async () => {
     const { createRestBrokerServer } = await import("../vox_rest_broker/rest-broker");
-    const server = createRestBrokerServer(() => undefined);
+    let secret: string | undefined;
+    const server = createRestBrokerServer(() => secret);
     await new Promise<void>((r) => server.listen(0, "127.0.0.1", () => r()));
     const port = (server.address() as { port: number }).port;
     const res = await fetch(`http://127.0.0.1:${port}/health`);
@@ -47,6 +48,9 @@ describe("createRestBrokerServer /health", () => {
     // /execute still requires the mint secret.
     const exec = await fetch(`http://127.0.0.1:${port}/execute`, { method: "POST", body: "{}" });
     expect(exec.status).toBe(401);
+    expect((await fetch(`http://127.0.0.1:${port}/ready`)).status).toBe(503);
+    secret = "registered";
+    expect((await fetch(`http://127.0.0.1:${port}/ready`)).status).toBe(200);
     await new Promise<void>((r) => server.close(() => r()));
   });
 });

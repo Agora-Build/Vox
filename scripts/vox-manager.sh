@@ -35,9 +35,9 @@ usage() {
     echo "  --env      Env file to load (default: .env in the current working directory)."
     echo "  --force    Skip health waits and confirm install/replacement; may interrupt evals or remove DialF support."
     echo "  self       Update this script from the official Vox main branch; no Docker or .env needed."
-    echo "  vox        Install Core using ./vox-core.env by default, or select a file with --env."
+    echo "  vox        Install or upgrade Core using ./vox-core.env by default. Upgrades back up PostgreSQL."
     echo "  vox check-env  Validate the Core env file without deploying."
-    echo "  broker     Install a broker using ./vox-auth-session-broker.env or ./vox-rest-broker.env."
+    echo "  broker     Install or upgrade a broker using ./vox-auth-session-broker.env or ./vox-rest-broker.env."
     echo "  No arguments installs/upgrades vox_agent using .env in the current directory."
     echo "  EVAL_TOKEN selects eval; CLASH_TOKEN selects Clash. Missing/empty tokens leave that service untouched."
     echo "  EVAL_VERSION / CLASH_VERSION select each service's image tag or sha256 manifest digest (default: latest)."
@@ -80,6 +80,163 @@ valid_image_version() {
     [[ "$1" =~ ^[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,127}$ || "$1" =~ ^sha256:[a-f0-9]{64}$ ]]
 }
 
+official_image_ref() {
+    case "$1" in "$2"|"$2":*|"$2"@*) return 0 ;; *) return 1 ;; esac
+}
+
+pull_service_image() {
+    local repository="$1" version="$2" digest
+    if [[ "$version" = sha256:* ]]; then service_image="$repository@$version"
+    else service_image="$repository:$version"; fi
+    docker pull "$service_image" || return 1
+    service_image_id=$(docker image inspect "$service_image" --format '{{.Id}}') || return 1
+    [[ "$service_image_id" =~ ^sha256:[a-f0-9]{64}$ ]] || return 1
+    pinned_service_image="$service_image"
+    if [[ "$version" != sha256:* ]]; then
+        pinned_service_image=""
+        while IFS= read -r digest; do
+            if [[ "$digest" = "$repository@"* ]] &&
+                [[ "${digest#*@}" =~ ^sha256:[a-f0-9]{64}$ ]]; then
+                pinned_service_image="$digest"
+                break
+            fi
+        done < <(docker image inspect "$service_image_id" --format '{{range .RepoDigests}}{{println .}}{{end}}')
+    fi
+    [[ -n "$pinned_service_image" ]] &&
+        [[ "$(docker image inspect "$pinned_service_image" --format '{{.Id}}')" = "$service_image_id" ]]
+}
+
+find_deployed_service() {
+    local name="$1" repository="$2" ref
+    deployed_id=$(docker container ls -aq --no-trunc --filter "name=^/${name}$") || return 1
+    [[ -n "$deployed_id" ]] || return 0
+    ref=$(docker container inspect --format '{{.Config.Image}}' "$deployed_id") || return 1
+    if ! official_image_ref "$ref" "$repository"; then
+        printf 'Error: %s belongs to another image.\n' "$name" >&2
+        return 1
+    fi
+}
+
+replace_service() (
+    local replacement_name="$1" old_id="$2" restart_policy="$3" readiness="$4" wait_seconds="$5"
+    local prepare="$6" rollback_allowed="$7"
+    shift 7
+    local replacement_dir candidate_id="" old_name="" old_policy="" old_state="" backup_name=""
+    local stopped_old="" start_attempted="" completed="" deadline state current_name active_id
+    local db_env="" db_state="" backup_dir="" backup_archive=""
+    replacement_dir=$(umask 077; mktemp -d "${TMPDIR:-/tmp}/vox-manager-replacement.XXXXXX") || return 1
+    local cidfile="$replacement_dir/container.cid"
+
+    recover_replacement() {
+        local candidate_removed=1
+        trap - EXIT INT TERM
+        if [[ -z "$completed" ]]; then
+            if [[ -z "$candidate_id" && -s "$cidfile" ]]; then candidate_id=$(< "$cidfile"); fi
+            if [[ "$candidate_id" =~ ^[a-f0-9]{64}$ ]]; then
+                if ! docker rm -f "$candidate_id" >/dev/null; then
+                    candidate_removed=0
+                    printf 'Could not remove candidate %s. Inspect it before restarting the previous container.\n' "$candidate_id" >&2
+                fi
+            fi
+            if [[ -n "$stopped_old" && "$candidate_removed" = 1 ]]; then
+                if [[ -n "$start_attempted" ]] && ! "$rollback_allowed"; then
+                    printf 'Previous container retained as %s. Restore a compatible database before starting it.\n' "$backup_name" >&2
+                    [[ -z "$backup_archive" ]] || printf 'PostgreSQL backup: %s\n' "$backup_archive" >&2
+                elif current_name=$(docker inspect --format '{{.Name}}' "$old_id") &&
+                    { [[ "$current_name" = "/$old_name" ]] || docker rename "$old_id" "$old_name"; } &&
+                    docker update --restart "$old_policy" "$old_id" >/dev/null; then
+                    case "$old_state" in
+                        running|restarting)
+                            if docker start "$old_id" >/dev/null; then
+                                printf 'Restarted previous container %s.\n' "$old_name" >&2
+                            else
+                                printf 'Could not restart previous container. Recover with docker start %s.\n' "$old_id" >&2
+                            fi ;;
+                        *) printf 'Restored previous container %s in its stopped state.\n' "$old_name" >&2 ;;
+                    esac
+                else
+                    printf 'Could not restore previous container automatically. Inspect %s.\n' "$old_id" >&2
+                fi
+            fi
+        fi
+        if [[ -n "$backup_dir" && -z "$backup_archive" ]]; then
+            rm -f -- "$backup_dir/.vox.dump.partial"
+            rmdir -- "$backup_dir" 2>/dev/null || true
+        fi
+        rm -f -- "$cidfile" "$replacement_dir/database.env" "$replacement_dir/postgres.env" "$replacement_dir/postgres-client.env"
+        rmdir -- "$replacement_dir"
+    }
+    trap recover_replacement EXIT
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
+
+    if ! docker create --quiet --pull=never --name "$replacement_name-candidate" --cidfile "$cidfile" "$@" >/dev/null ||
+        [[ ! -s "$cidfile" ]]; then
+        printf 'Error: could not prepare %s. Inspect any existing candidate container before retrying.\n' "$replacement_name" >&2
+        return 1
+    fi
+    candidate_id=$(< "$cidfile")
+    [[ "$candidate_id" =~ ^[a-f0-9]{64}$ ]] || return 1
+    active_id=$(docker container ls -aq --no-trunc --filter "name=^/${replacement_name}$") || return 1
+    if [[ -n "$active_id" && "$active_id" != "$old_id" ]]; then
+        printf 'Error: %s changed during preflight. Retry with the current container.\n' "$replacement_name" >&2
+        return 1
+    fi
+    "$prepare" || return "$?"
+
+    if [[ -n "$old_id" ]]; then
+        old_name=$(docker inspect --format '{{.Name}}' "$old_id") || return 1
+        old_name=${old_name#/}
+        [[ "$old_name" =~ ^[a-zA-Z0-9][a-zA-Z0-9_.-]*$ ]] || return 1
+        if [[ "$old_name" = "$replacement_name-previous-"* ]]; then
+            printf 'Error: %s was already replaced. Retry with the current container.\n' "$replacement_name" >&2
+            return 1
+        fi
+        old_state=$(docker inspect --format '{{.State.Status}}' "$old_id") || return 1
+        old_policy=$(docker inspect --format '{{.HostConfig.RestartPolicy.Name}}{{if and (eq .HostConfig.RestartPolicy.Name "on-failure") .HostConfig.RestartPolicy.MaximumRetryCount}}:{{.HostConfig.RestartPolicy.MaximumRetryCount}}{{end}}' "$old_id") || return 1
+        old_policy=${old_policy:-no}
+        backup_name="$replacement_name-previous-${candidate_id:0:12}"
+        stopped_old=1
+        docker update --restart no "$old_id" >/dev/null &&
+            docker stop "$old_id" >/dev/null &&
+            docker rename "$old_id" "$backup_name" || return 1
+    fi
+    start_attempted=1
+    if ! docker start "$candidate_id" >/dev/null; then
+        printf 'Error: could not start %s.\n' "$replacement_name" >&2
+        return 1
+    fi
+
+    deadline=$((SECONDS + wait_seconds))
+    while ((SECONDS < deadline)); do
+        state=$(docker inspect --format '{{.State.Status}}' "$candidate_id") || return 1
+        case "$state" in
+            exited|dead|restarting)
+                printf 'Error: %s is %s during startup.\n' "$replacement_name" "$state" >&2
+                return 1 ;;
+            running)
+                if "$readiness" "$candidate_id"; then
+                    docker update --restart "$restart_policy" "$candidate_id" >/dev/null || return 1
+                    state=$(docker inspect --format '{{.State.Status}}' "$candidate_id") || return 1
+                    if [[ "$state" != running ]]; then
+                        printf 'Error: %s is %s after its health check.\n' "$replacement_name" "$state" >&2
+                        return 1
+                    fi
+                    docker rename "$candidate_id" "$replacement_name" || return 1
+                    completed=1
+                    printf '%s is ready.\n' "$replacement_name"
+                    if [[ -n "$backup_name" ]]; then
+                        printf 'Previous container: %s (original restart policy: %s).\n' "$backup_name" "$old_policy"
+                    fi
+                    return 0
+                fi ;;
+        esac
+        sleep 1
+    done
+    printf 'Error: %s did not pass its health check within %ss.\n' "$replacement_name" "$wait_seconds" >&2
+    return 1
+)
+
 private_ipv4_host() {
     local octet='(25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])'
     local private_ipv4="^((10|127)\.$octet|192\.168|172\.(1[6-9]|2[0-9]|3[01]))\.$octet\.$octet$"
@@ -93,53 +250,108 @@ private_service_host() {
         || private_ipv4_host "$host"
 }
 
+core_db_probe() {
+    docker run --rm -i --pull=never --network "$network" --env-file "$db_env" \
+        --entrypoint node "$pinned_service_image" - "$1" <<'JS'
+const { Client } = require("pg");
+const { createHash } = require("node:crypto");
+async function probe() {
+  const database = new URL(process.env.DATABASE_URL);
+  const client = new Client({ connectionString: database.href, connectionTimeoutMillis: 5000, query_timeout: 5000 });
+  try {
+    await client.connect();
+    await client.query("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY");
+    const { rows: [meta] } = await client.query(`
+      SELECT current_setting('server_version_num')::int AS version,
+             to_regclass('public._schema_version') IS NOT NULL AS core,
+             to_regclass('public._plugin_schema_versions') IS NOT NULL AS plugins
+    `);
+    const core = meta.core ? (await client.query("SELECT version FROM public._schema_version ORDER BY version")).rows : null;
+    const plugins = meta.plugins ? (await client.query("SELECT plugin_id, version, checksum FROM public._plugin_schema_versions ORDER BY plugin_id, version")).rows : null;
+    const state = createHash("sha256").update(JSON.stringify([core, plugins])).digest("hex");
+    if (process.argv[2] === "state") {
+      console.log(state);
+      return;
+    }
+    const password = database.searchParams.get("password") ?? decodeURIComponent(database.password);
+    database.password = "";
+    database.searchParams.delete("password");
+    database.searchParams.delete("uselibpqcompat");
+    if (/[\r\n\0]/.test(password) || database.searchParams.has("sslpassword")) throw new Error();
+    console.log(Math.floor(meta.version / 10000));
+    console.log(state);
+    console.log("VOX_BACKUP_DATABASE=" + database.href);
+    console.log("PGCONNECT_TIMEOUT=5");
+    console.log("PGPASSWORD=" + password);
+  } finally {
+    await client.end();
+  }
+}
+probe().catch(() => { console.error("Could not read PostgreSQL migration state or prepare backup credentials."); process.exitCode = 1; });
+JS
+}
+
+prepare_core_backup() {
+    local postgres_major postgres_image candidate_database profile="$replacement_dir/postgres.env"
+    candidate_database=$(docker inspect --format '{{range .Config.Env}}{{println .}}{{end}}' "$candidate_id" |
+        sed -n 's/^DATABASE_URL=//p') || return 1
+    if [[ "$candidate_database" != "${config[DATABASE_URL]}" ]]; then
+        printf 'Error: the candidate database configuration changed during preflight.\n' >&2
+        return 1
+    fi
+    [[ -n "$old_id" ]] || return 0
+    db_env="$replacement_dir/database.env"
+    (umask 077; printf 'DATABASE_URL=%s\n' "${config[DATABASE_URL]}" > "$db_env") || return 1
+    (umask 077; core_db_probe backup > "$profile") || return 1
+    {
+        IFS= read -r postgres_major &&
+        IFS= read -r db_state &&
+        (umask 077; cat > "$replacement_dir/postgres-client.env")
+    } < "$profile" || return 1
+    [[ "$postgres_major" =~ ^[0-9]{2}$ && "$db_state" =~ ^[a-f0-9]{64}$ ]] || return 1
+    profile="$replacement_dir/postgres-client.env"
+    postgres_image="postgres:$postgres_major-alpine"
+    docker pull "$postgres_image" && postgres_image=$(docker image inspect "$postgres_image" --format '{{.Id}}') || return 1
+    local backup_root="${config[VOX_CORE_BACKUP_DIR]:-./vox-backups}"
+    mkdir -p -- "$backup_root" || return 1
+    backup_dir=$(umask 077; mktemp -d "$backup_root/vox-core.XXXXXX") || return 1
+    printf 'Backing up PostgreSQL while Core is still available...\n'
+    if ! (umask 077; docker run --rm --pull=never --network "$network" --env-file "$profile" \
+            --entrypoint sh "$postgres_image" -ec 'exec pg_dump --no-password --lock-wait-timeout=5000 --format=custom --dbname="$VOX_BACKUP_DATABASE"' \
+            > "$backup_dir/.vox.dump.partial") ||
+        ! docker run --rm -i --pull=never --network none --entrypoint pg_restore "$postgres_image" \
+            --exit-on-error --file=/dev/null < "$backup_dir/.vox.dump.partial" ||
+        [[ "$(core_db_probe state)" != "$db_state" ]] ||
+        ! mv -- "$backup_dir/.vox.dump.partial" "$backup_dir/vox.dump"; then
+        printf 'Error: PostgreSQL backup could not be verified. Core was left untouched.\n' >&2
+        return 1
+    fi
+    backup_archive="$backup_dir/vox.dump"
+    printf 'PostgreSQL backup verified: %s\n' "$backup_archive"
+}
+
+core_rollback_allowed() {
+    [[ -n "$db_state" && "$(core_db_probe state)" = "$db_state" ]]
+}
+
+core_ready() {
+    curl --fail --silent --noproxy '*' --max-time 2 --output /dev/null "$address/api/health"
+}
+
 deploy_core() {
     local file="$1" port="$2" version="$3" network="$4"
-    local image container_id publish_enabled state deadline address="http://127.0.0.1:$port"
-    local startup_timeout=300
-    if [[ "$version" = sha256:* ]]; then image="ghcr.io/agora-build/vox@$version"
-    else image="ghcr.io/agora-build/vox:$version"; fi
-
+    local service_image service_image_id pinned_service_image deployed_id publish_enabled address="http://127.0.0.1:$port"
     command -v docker >/dev/null || core_error 'Docker is required to deploy Core.'
     command -v curl >/dev/null || core_error 'curl is required to verify Core startup.'
-    if docker container inspect vox-core >/dev/null 2>&1; then
-        core_error 'Container vox-core already exists. Inspect it with docker ps -a --filter name=vox-core.'
-    fi
     publish_enabled=$(docker network inspect --format '{{and (not .Internal) (ne .Driver "host") (ne .Driver "null")}}' -- "$network") \
         || core_error "Check the Docker network $network and attach your PostgreSQL container before deploying."
     [[ "$publish_enabled" = true ]] || core_error 'Core requires a Docker network with loopback port publishing.'
-
-    printf 'Deploying %s on %s\n' "$image" "$network"
-    container_id=$(docker create --quiet --pull=always --name vox-core \
-        --network "$network" --env-file "$file" --publish "127.0.0.1:$port:$port" "$image") \
-        || core_error 'Could not create the Vox Core container.'
-    if ! docker container start "$container_id" >/dev/null; then
-        docker container rm "$container_id" >/dev/null || true
-        core_error 'Could not start vox-core. Fix the Docker error and retry.'
-    fi
-
-    deadline=$((SECONDS + startup_timeout))
-    printf 'Waiting for Vox Core to finish startup at %s\n' "$address"
-    while ((SECONDS < deadline)); do
-        state=$(docker container inspect --format '{{.State.Status}}' "$container_id") \
-            || core_error 'Could not read the Vox Core container state.'
-        case "$state" in
-            exited|dead|restarting) core_error "Vox Core is $state. Check docker logs --tail 100 vox-core." ;;
-            running)
-                if curl --fail --silent --noproxy '*' --max-time 2 --output /dev/null "$address/api/health"; then
-                    docker container update --restart unless-stopped "$container_id" >/dev/null \
-                        || core_error 'Core is responding. Set its restart policy with docker update --restart unless-stopped vox-core.'
-                    state=$(docker container inspect --format '{{.State.Status}}' "$container_id") \
-                        || core_error 'Could not confirm the Vox Core container state.'
-                    [[ "$state" = running ]] || core_error "Vox Core is $state. Check docker logs --tail 100 vox-core."
-                    printf 'Vox Core is ready at %s\n' "$address"
-                    return 0
-                fi
-                ;;
-        esac
-        sleep 1
-    done
-    core_error "Timed out waiting for $address/api/health. Follow docker logs -f vox-core to check migration progress."
+    find_deployed_service vox-core ghcr.io/agora-build/vox || core_error 'Could not identify the existing Core container.'
+    pull_service_image ghcr.io/agora-build/vox "$version" || core_error 'Could not pull and verify the Core image.'
+    printf 'Preparing %s on %s\n' "$service_image" "$network"
+    replace_service vox-core "$deployed_id" unless-stopped core_ready 300 prepare_core_backup core_rollback_allowed \
+        --network "$network" --network-alias vox-core --env-file "$file" --publish "127.0.0.1:$port:$port" "$pinned_service_image" || return "$?"
+    printf 'Vox Core is ready at %s\n' "$address"
 }
 
 read_deployment_env() {
@@ -253,7 +465,8 @@ manage_core() (
 deploy_broker() (
     set +x
     local broker_type="$1" component="vox-$1-broker"
-    local file="${2:-$component.env}" port version network image core_url core_host advertise_url hostname driver container_id state deadline members
+    local file="${2:-$component.env}" port version network core_url core_host advertise_url hostname driver members
+    local service_image service_image_id pinned_service_image deployed_id
     local -A config=()
     local origin_pattern='^https?://([[:alnum:]_.-]+|\[[0-9a-fA-F:.]+\])(:([0-9]{1,5}))?/?$'
     local advertise_error='BROKER_ADVERTISE_URL must be a private HTTP origin reachable from Core.'
@@ -290,13 +503,7 @@ deploy_broker() (
     hostname=${BASH_REMATCH[1],,}
     [[ "$hostname" != localhost && "$hostname" != 127.* ]] && private_service_host "$hostname" \
         || core_error "$advertise_error"
-    if [[ "$version" = sha256:* ]]; then image="ghcr.io/agora-build/$component@$version"
-    else image="ghcr.io/agora-build/$component:$version"; fi
-
     command -v docker >/dev/null || core_error 'Docker is required to deploy a broker.'
-    if docker container inspect "$component" >/dev/null 2>&1; then
-        core_error "Container $component already exists. Inspect it with docker ps -a --filter name=$component."
-    fi
     driver=$(docker network inspect --format '{{.Driver}}' -- "$network") \
         || core_error "Check the broker's Docker network $network before deploying."
     case "$driver" in
@@ -309,48 +516,39 @@ deploy_broker() (
         [[ $'\n'"$members"$'\n' = *$'\nvox-core\n'* ]] || core_error "Attach vox-core to $network or set VOX_CORE_URL."
     fi
 
-    printf 'Deploying %s on %s\n' "$image" "$network"
-    container_id=$(docker create --quiet --pull=always --name "$component" \
-        --network "$network" --env-file "$file" --env "VOX_CORE_URL=${core_url%/}" \
-        --env "BROKER_ADVERTISE_URL=${advertise_url%/}" --env "BROKER_PORT=$port" "$image") \
-        || core_error "Could not create $component."
-    if ! docker container start "$container_id" >/dev/null; then
-        docker container rm "$container_id" >/dev/null || true
-        core_error "Could not start $component. Fix the Docker error and retry."
-    fi
-
-    deadline=$((SECONDS + 60))
-    while ((SECONDS < deadline)); do
-        state=$(docker container inspect --format '{{.State.Status}}' "$container_id") \
-            || core_error "Could not read the state of $component."
-        case "$state" in
-            exited|dead|restarting) core_error "$component is $state. Check docker logs --tail 100 $component." ;;
-            running)
-                if docker exec "$container_id" node -e '
-                    fetch(`http://127.0.0.1:${process.argv[1]}/health`, { signal: AbortSignal.timeout(2000) })
-                        .then(res => { if (!res.ok) process.exitCode = 1; })
-                        .catch(() => { process.exitCode = 1; });
-                ' "$port" >/dev/null 2>&1; then
-                    # The broker listens before it receives the registration response.
-                    sleep 5
-                    state=$(docker container inspect --format '{{.State.Status}}' "$container_id") \
-                        || core_error "Could not confirm the state of $component."
-                    [[ "$state" = running ]] || core_error "$component is $state. Check docker logs --tail 100 $component."
-                    docker container update --restart unless-stopped "$container_id" >/dev/null \
-                        || core_error "Set the restart policy with docker update --restart unless-stopped $component."
-                    state=$(docker container inspect --format '{{.State.Status}}' "$container_id") \
-                        || core_error "Could not confirm the state of $component."
-                    [[ "$state" = running ]] || core_error "$component is $state. Check docker logs --tail 100 $component."
-                    printf '%s is listening. Confirm registration and From Core reachability in Console > Brokers.\n' "$component"
-                    return 0
-                fi
-                ;;
-        esac
-        sleep 1
-    done
-    docker container stop "$container_id" >/dev/null || true
-    core_error "Timed out waiting for $component. Check docker logs --tail 100 $component."
+    find_deployed_service "$component" "ghcr.io/agora-build/$component" || core_error 'Could not identify the existing broker container.'
+    pull_service_image "ghcr.io/agora-build/$component" "$version" || core_error 'Could not pull and verify the broker image.'
+    docker run --rm --pull=never --network "$network" --entrypoint node "$pinned_service_image" -e '
+        fetch(process.argv[1], { signal: AbortSignal.timeout(5000), redirect: "error" })
+            .then(res => { if (!res.ok) process.exitCode = 1; })
+            .catch(() => { process.exitCode = 1; });
+    ' "${core_url%/}/api/health" || core_error 'Core is unreachable from the selected broker network.'
+    printf 'Preparing %s on %s\n' "$service_image" "$network"
+    replace_service "$component" "$deployed_id" unless-stopped broker_ready 60 true true \
+        --network "$network" --network-alias "$component" --env-file "$file" --env "VOX_CORE_URL=${core_url%/}" \
+        --env "BROKER_ADVERTISE_URL=${advertise_url%/}" --env "BROKER_PORT=$port" "$pinned_service_image" || return "$?"
+    printf 'Confirm registration and From Core reachability in Console > Brokers.\n'
 )
+
+broker_ready() {
+    local check
+    check=$(docker exec "$1" node -e '
+        async function ready() {
+            const base = "http://127.0.0.1:" + process.argv[1];
+            const res = await fetch(base + "/ready", { signal: AbortSignal.timeout(2000) });
+            if (res.ok) console.log("ready");
+            else if (res.status === 404 && (await fetch(base + "/health", { signal: AbortSignal.timeout(2000) })).ok) {
+                console.log("legacy");
+            }
+        }
+        ready().catch(() => { process.exitCode = 1; });
+    ' "$port" 2>/dev/null) || return 1
+    case "$check" in
+        ready) return 0 ;;
+        legacy) sleep 5; [[ "$(docker container inspect --format '{{.State.Status}}' "$1")" = running ]] ;;
+        *) return 1 ;;
+    esac
+}
 
 print_manual_download_instructions() {
     printf '%s\n' \
@@ -892,10 +1090,6 @@ declare -A running_containers=()
 declare -A target_images=()
 declare -A target_refs=()
 
-official_image_ref() {
-    case "$1" in "$2"|"$2":*|"$2"@*) return 0 ;; *) return 1 ;; esac
-}
-
 # Recorded references survive retagging; bare IDs need their local repository
 # metadata. Never use the newly selected version to identify an old container.
 discover_container() {
@@ -918,6 +1112,9 @@ discover_container() {
             return 1
         fi
         recorded="${fields[1]}" image_id="${fields[2]}" state="${fields[3]}"
+        if [[ "${fields[0]}" = "/$component-previous-"* ]]; then
+            case "$state" in created|exited|dead) continue ;; esac
+        fi
         repository_match="" bare_id=""
         official_image_ref "$recorded" "$repo" && repository_match=1
         if [[ "$recorded" =~ ^(sha256:)?[a-f0-9]{12,64}$ ]]; then
@@ -1032,76 +1229,17 @@ done
 
 # Prepare credentials before stopping anything; never put token values in argv.
 manager_env_dir=""
-previous_container_id=""
-previous_container_name=""
-previous_container_renamed=""
-candidate_id_file=""
 manager_failed=0
 
-candidate_container_id() {
-    local id
-    [ -n "$candidate_id_file" ] && [ -f "$candidate_id_file" ] || return 1
-    id=$(< "$candidate_id_file")
-    [[ "$id" =~ ^[a-f0-9]{64}$ ]] || return 1
-    printf '%s\n' "$id"
-}
-
-recover_failed_start() {
-    local candidate_id
-    # A failed run may leave a container. Only remove the ID Docker wrote for us,
-    # never a stable name that another process might have claimed.
-    if candidate_id=$(candidate_container_id); then
-        if ! docker rm -f "$candidate_id" > /dev/null; then
-            echo "WARNING: could not remove failed replacement $candidate_id; inspect it before recovery." >&2
-        fi
-    elif [ -n "$candidate_id_file" ] && [ -s "$candidate_id_file" ]; then
-        echo "WARNING: invalid replacement ID file; no container was removed by name." >&2
-    fi
-    candidate_id_file=""
-    if [ -n "$previous_container_id" ]; then
-        if [ -n "$previous_container_renamed" ] &&
-            ! docker rename "$previous_container_id" "$previous_container_name"; then
-            echo "WARNING: could not restore the old container's name; recover it by ID." >&2
-        fi
-        echo "Old container preserved: $previous_container_id (image $running_image_id)." >&2
-        echo "To start the old image with its original configuration:" >&2
-        echo "  docker start $previous_container_id" >&2
-    fi
-    previous_container_id=""
-    previous_container_renamed=""
-}
-
-retain_previous_container() {
-    local original_name
-    if ! original_name=$(docker inspect --format '{{.Name}}' "$running_id") ||
-        [[ ! "$original_name" =~ ^/[a-zA-Z0-9][a-zA-Z0-9_.-]*$ ]]; then
-        echo "Error: cannot determine the old container's name; leaving $name unchanged." >&2
-        return 1
-    fi
-    previous_container_id="$running_id"
-    previous_container_name="${original_name#/}"
-    echo "Stopping ${running_id:0:12}..."
-    if ! docker stop "$running_id" > /dev/null; then
-        echo "Error: could not stop $name; skipping replacement." >&2
-        recover_failed_start
-        return 1
-    fi
-    if [ "$previous_container_name" = "$name" ]; then
-        if ! docker rename "$running_id" "$name-previous-${manager_env_dir##*/}"; then
-            echo "Error: could not free the service name; skipping replacement." >&2
-            recover_failed_start
-            return 1
-        fi
-        previous_container_renamed=1
-    fi
-    echo "Keeping old container $running_id until the replacement starts."
+agent_ready() {
+    local url status
+    url=$(container_health_url "$1") && status=$(health_status "$url") || return 1
+    case "$status" in idle|occupied|uploading) return 0 ;; *) return 1 ;; esac
 }
 
 cleanup_container_env() {
-    recover_failed_start
     if [ -n "$manager_env_dir" ]; then
         rm -f -- "$manager_env_dir/vox-eval-agentd.env" "$manager_env_dir/vox-clash-runner.env"
-        rm -f -- "$manager_env_dir/vox-eval-agentd.cid" "$manager_env_dir/vox-clash-runner.cid"
         rmdir -- "$manager_env_dir"
     fi
 }
@@ -1381,46 +1519,20 @@ for name in "${!images[@]}"; do
         fi
     fi
 
-    if [ -n "$running_id" ] && ! retain_previous_container; then
-        manager_failed=1
-        continue
-    fi
-
-    # Pin the image, allocate a loopback health port, and track partial starts by ID.
-    candidate_id_file="$manager_env_dir/$name.cid"
-    start_succeeded=""
-    if docker run -d --name "$name" --restart "$RESTART_POLICY" --pull=never \
+    if replace_service "$name" "$running_id" "$RESTART_POLICY" agent_ready 60 true true \
         --label "org.agora.vox.image=$image" --label "org.agora.vox.version=$selected_version" \
         -p "127.0.0.1::${HEALTH_PORT}" ${device_args[@]+"${device_args[@]}"} ${mount_args[@]+"${mount_args[@]}"} \
-        --cidfile "$candidate_id_file" --env-file "${token_env_files[$name]}" "${env_args[@]}" "$pinned_image" > /dev/null; then
-        if new_container_id=$(candidate_container_id) &&
-            new_state=$(docker inspect --format '{{.State.Status}}' "$new_container_id") &&
-            [ "$new_state" = running ]; then
-            start_succeeded=1
-        fi
-    fi
-    rm -f -- "${token_env_files[$name]}"
-    if [ -z "$start_succeeded" ]; then
-        echo "Error: $name did not start successfully." >&2
-        recover_failed_start
+        --env-file "${token_env_files[$name]}" "${env_args[@]}" "$pinned_image"; then
+        new_containers[$name]=$name
+        echo "Started $name ($image -> $selected_image_id)"
+    else
+        replacement_status=$?
+        case "$replacement_status" in 130|143) exit "$replacement_status" ;; esac
         manager_failed=1
         echo "-----------------------------------"
         continue
     fi
-
-    candidate_id_file=""
-    retained_id="$previous_container_id"
-    previous_container_id=""
-    previous_container_renamed=""
-    if [ -n "$retained_id" ]; then
-        if ! docker rm "$retained_id" > /dev/null; then
-            echo "WARNING: replacement is running, but old container $retained_id could not be removed." >&2
-            manager_failed=1
-        fi
-    fi
-    short_id="${new_container_id:0:12}"
-    new_containers[$name]=$short_id
-    echo "Started $name: $short_id ($image -> $selected_image_id)"
+    rm -f -- "${token_env_files[$name]}"
     [ "$name" = "vox-eval-agentd" ] && [ -n "$dialf_detected" ] && report_dialf_check "$name"
 
     # Host audio availability does not prove the device is visible inside Docker.

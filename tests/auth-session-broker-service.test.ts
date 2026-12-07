@@ -454,10 +454,11 @@ describe("auth-session-broker HTTP service", () => {
   let baseUrl: string;
   let received: MintRequest[] = [];
   let mintImpl: (req: MintRequest) => Promise<unknown> = async () => ({ cookies: [] });
+  let brokerSecret: string | undefined = "s3";
 
   beforeAll(async () => {
     server = createBrokerServer({
-      getSecret: () => "s3",
+      getSecret: () => brokerSecret,
       mint: async (req) => {
         received.push(req);
         return mintImpl(req);
@@ -476,6 +477,18 @@ describe("auth-session-broker HTTP service", () => {
     const res = await fetch(`${baseUrl}/health`);
     expect(res.status).toBe(200);
     expect(await res.json()).toEqual({ status: "ok" });
+  });
+
+  it("reports readiness only after Core registration supplies a secret", async () => {
+    brokerSecret = undefined;
+    try {
+      expect((await fetch(`${baseUrl}/ready`)).status).toBe(503);
+      expect((await fetch(`${baseUrl}/health`)).status).toBe(200);
+      brokerSecret = "s3";
+      expect((await fetch(`${baseUrl}/ready`)).status).toBe(200);
+    } finally {
+      brokerSecret = "s3";
+    }
   });
 
   it("POST /mint with no auth header returns 401", async () => {
