@@ -803,6 +803,21 @@ export const insertEvalResultSchema = createInsertSchema(evalResults).omit({
 export type InsertEvalResult = z.infer<typeof insertEvalResultSchema>;
 export type EvalResult = typeof evalResults.$inferSelect;
 
+export const evalVoiceJobs = pgTable("eval_voice_jobs", {
+  evalResultId: integer("eval_result_id").primaryKey().references(() => evalResults.id, { onDelete: "cascade" }),
+  status: text("status").notNull().default("queued"),
+  inputs: jsonb("inputs").notNull(),
+  leaseId: uuid("lease_id"),
+  leaseUntil: timestamp("lease_until", { withTimezone: true }),
+  attempts: integer("attempts").notNull().default(0),
+  availableAt: timestamp("available_at", { withTimezone: true }).notNull().defaultNow(),
+  result: jsonb("result"),
+}, (table) => ({
+  queueIdx: index("eval_voice_jobs_queue_idx").on(table.availableAt, table.evalResultId)
+    .where(sql`${table.status} IN ('queued', 'running')`),
+  statusCheck: check("eval_voice_jobs_status_check", sql`${table.status} IN ('queued', 'running', 'completed', 'failed')`),
+}));
+
 // ==================== USER STORAGE CONFIG ====================
 
 export const userStorageConfig = pgTable("user_storage_config", {

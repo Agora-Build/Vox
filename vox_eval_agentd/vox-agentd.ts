@@ -45,6 +45,7 @@ import { normalizeDialableNumber } from '../shared/steps';
 import { DialfClient, probeDialf, resolveDialfSocketPath, withSim, type DialfProbe } from './dialf-client';
 import { runPhoneJob, finishPhoneMetrics, type PhoneRunLog } from './phone-eval';
 import { runAnalyzeUpload, capabilitiesFor, aevalOnPath, writeLimited } from './analyze-upload';
+import { attachRecordingAnalysis } from './recording-analysis';
 import { detectLinkType, withLinkType } from './link-type';
 import { NetSignalsDetector, withNetSignals } from './net-signals';
 import { claimFirstAvailable, claimOutcome, type ClaimOutcome } from './job-pick';
@@ -893,6 +894,9 @@ class VoxEvalAgentDaemon {
         chunkId: g.chunkId,
         sampleCount: g.samples.length,
         hasInterruptPhase: groupHasInterruptPhase(g),
+        artifactPrefix: chunkFiles.length > 1 && this.lastOutputDir
+          ? path.basename(path.dirname(this.lastOutputDir))
+          : undefined,
         metrics: (result.rawData && typeof result.rawData === 'object')
           ? result.rawData as Record<string, unknown> : {},
       });
@@ -922,6 +926,9 @@ class VoxEvalAgentDaemon {
     );
     if (usableChunk) {
       console.warn('[Daemon] Merged turn-level metrics empty — using a chunk result with data');
+      if (usableChunk.rawData && mergedRawData.recording_analysis) {
+        usableChunk.rawData.recording_analysis = mergedRawData.recording_analysis;
+      }
       return usableChunk;
     }
 
@@ -1345,6 +1352,10 @@ class VoxEvalAgentDaemon {
       const raw = fs.readFileSync(filePath, 'utf-8');
       console.log(`[Daemon] Reading ${path.basename(filePath)} (${raw.length} bytes)`);
       const metrics = JSON.parse(raw);
+      if (metrics.analysis_execution && path.basename(path.dirname(filePath)) === 'analysis') {
+        try { attachRecordingAnalysis(metrics, path.dirname(path.dirname(filePath))); }
+        catch { console.warn('[Daemon] Unable to read optional aeval recording evidence'); }
+      }
       console.log(`[Daemon] ${path.basename(filePath)} top-level keys: ${Object.keys(metrics).join(', ')}`);
 
       // --- Log raw aeval values ---

@@ -85,6 +85,7 @@ import {
   evalSchedules,
   evalJobs,
   evalResults,
+  evalVoiceJobs,
   apiKeys,
   pricingConfig,
   paymentMethods,
@@ -3713,10 +3714,18 @@ export class DatabaseStorage {
 
   // ==================== EVAL RESULT ARTIFACTS ====================
 
-  async updateEvalResultArtifacts(evalJobId: number, artifactUrl: string, artifactFiles: unknown): Promise<void> {
-    await db.update(evalResults)
-      .set({ artifactUrl, artifactFiles, artifactStatus: 'uploaded' })
-      .where(eq(evalResults.evalJobId, evalJobId));
+  async updateEvalResultArtifacts(
+    evalJobId: number, artifactUrl: string, artifactFiles: unknown,
+    voice?: { resultId: number; inputs: import("@shared/voice-naturalness").VoiceInputs },
+  ): Promise<void> {
+    await db.transaction(async (tx) => {
+      await tx.update(evalResults)
+        .set({ artifactUrl, artifactFiles, artifactStatus: 'uploaded' })
+        .where(eq(evalResults.evalJobId, evalJobId));
+      if (voice?.inputs.length) {
+        await tx.insert(evalVoiceJobs).values({ evalResultId: voice.resultId, inputs: voice.inputs }).onConflictDoNothing();
+      }
+    });
   }
 
   async updateEvalResultArtifactStatus(evalJobId: number, status: string): Promise<void> {

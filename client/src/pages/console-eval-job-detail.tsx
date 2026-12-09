@@ -13,6 +13,7 @@ import { useToast } from "@/hooks/use-toast";
 import { apiRequest, queryClient } from "@/lib/queryClient";
 import { formatSmartTimestamp, formatSite, formatRegion, toYaml } from "@/lib/utils";
 import type { EvalJob, EvalResult } from "@shared/schema";
+import type { VoiceNaturalness } from "@shared/voice-naturalness";
 import { EvalResultView } from "@/components/eval-result-view";
 import { formatTag, explainSystemReason, isSystemKey, type JobTag } from "@shared/tags";
 import { accessHint } from "@/lib/access-text";
@@ -41,7 +42,7 @@ interface AuthStatus {
 
 interface JobDetailResponse {
   job: EvalJob;
-  result: EvalResult | null;
+  result: (EvalResult & { voiceNaturalness?: VoiceNaturalness }) | null;
   evalFlowName: string;
   creatorName: string | null;
   /** Pending only: why it's still waiting — the claim rule run over the agents online now. */
@@ -73,8 +74,9 @@ export default function ConsoleEvalJobDetail({ jobId }: { jobId: number }) {
     refetchInterval: (query) => {
       const job = query.state.data?.job;
       const artStatus = query.state.data?.result?.artifactStatus;
+      const voiceStatus = query.state.data?.result?.voiceNaturalness?.status;
       if (job?.status === "pending" || job?.status === "running") return 20000;
-      if (artStatus === "uploading") return 10000;
+      if (artStatus === "pending" || artStatus === "uploading" || voiceStatus === "queued" || voiceStatus === "running") return 10000;
       return false;
     },
   });

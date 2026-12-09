@@ -26,6 +26,7 @@ export interface AudioPlayerProps {
   downloadUrl?: string;
   className?: string;
   onTimeChange?: (seconds: number) => void;
+  seekRequest?: { seconds: number };
 }
 
 export interface AudioWaveform {
