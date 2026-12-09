@@ -1,0 +1,44 @@
+id = "vox_naturalness"
+version = "1.0.0"
+description = "Score naturalness on agent speech excerpts supplied by Vox."
+thresholds_provisional = true
+
+[channels]
+mode = "mix"
+left = "question"
+right = "answer"
+target = "all"
+
+[segmentation]
+mode = "utterance"
+merge_gap_sec = 0.8
+backchannel_max_sec = 0.0
+backchannel_acknowledgments = []
+
+[layers]
+integrity = false
+acoustics = true
+fluency = false
+judge = false
+
+[scoring]
+integrity_weight = 0.0
+acoustics_weight = 1.0
+fluency_weight = 0.0
+mean_weight = 0.65
+defect_cap = 100.0
+
+[signal]
+minimum_bandwidth_hz = 3400.0
+
+[judge]
+qa_relevance = false
+history_turns = 0
+
+[verdict]
+pass_min = 85.0
+review_min = 60.0
+signal_defect = "fail"
+unanswered_question = "review"
+comprehension_issue = "review"
+review_on_findings = false

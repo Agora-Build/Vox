@@ -36,6 +36,9 @@ import {
 const pad = (i: number) => String(i).padStart(3, "0");
 const browserFalsePreset = "config/analysis_presets/lab_int_false.yaml";
 const nativeFalsePreset = "config/analysis_presets/lab_int_false_native.yaml";
+const defaultPreset = "config/analysis_presets/default.yaml";
+const nativeWebPreset = "config/analysis_presets/web_native.yaml";
+const hookWebPreset = "config/analysis_presets/web_hook.yaml";
 
 // Test-only stats helpers — mirror the daemon's metrics parser so we can assert
 // that merged turn-level data produces sensible MED/SD/P95.
@@ -342,7 +345,27 @@ describe("resolveCaseAnalysis", () => {
       params: { lab: { cases: { INT_FALSE: { analysis: { preset: "x" } } } } },
       steps: [],
     };
-    expect(resolveCaseAnalysis(scenario, "RSP_BASIC")).toEqual({ preset: "config/analysis_presets/default.yaml" });
+    expect(resolveCaseAnalysis(scenario, "RSP_BASIC")).toEqual({ preset: nativeWebPreset });
+  });
+
+  it.each([
+    [undefined, nativeWebPreset],
+    ["soundcard", nativeWebPreset],
+    ["web_hook", hookWebPreset],
+    ["custom", defaultPreset],
+  ])("resolves the historical web default with audio mode %s", (mode, preset) => {
+    const analysis = { preset: defaultPreset, report: { template: "medialab.html.jinja2" } };
+    const scenario: ParsedScenario = { name: "s", analysis, audio_io: { mode }, steps: [] };
+    expect(resolveCaseAnalysis(scenario, "INT_BASIC")).toEqual({ ...analysis, preset });
+    expect(analysis.preset).toBe(defaultPreset);
+  });
+
+  it("keeps explicit custom and named analysis presets", () => {
+    for (const preset of [hookWebPreset, nativeWebPreset, "custom.yaml"]) {
+      const analysis = { preset };
+      const scenario: ParsedScenario = { name: "s", analysis, steps: [] };
+      expect(resolveCaseAnalysis(scenario, "RSP_BASIC")).toBe(analysis);
+    }
   });
 
   it("returns undefined when neither per-case nor top-level analysis exists", () => {
@@ -397,7 +420,7 @@ describe("buildChunkYaml", () => {
     const intF = buildChunkYaml(scenario, prefix, [{ steps: [{ type: "lab.trace" }], caseId: "INT_FALSE", chunkId: "chunk_001" }], suffix, "INT_FALSE", "chunk_001");
     const rspAnalysis = (yaml.load(rsp) as Record<string, unknown>).analysis as Record<string, unknown>;
     const intAnalysis = (yaml.load(intF) as Record<string, unknown>).analysis as Record<string, unknown>;
-    expect(rspAnalysis.preset).toBe("config/analysis_presets/default.yaml");
+    expect(rspAnalysis.preset).toBe(nativeWebPreset);
     expect(intAnalysis).toEqual({ preset: nativeFalsePreset, report: { template: "medialab.html.jinja2" } });
   });
 
@@ -914,7 +937,7 @@ describe("end-to-end: full chunking pipeline", () => {
       const parsed = yaml.load(buildChunkYaml(scenario, stepsPrefix, g.samples, stepsSuffix, g.caseId, g.chunkId)) as Record<string, unknown>;
       expect(Array.isArray(parsed.steps)).toBe(true);
       const preset = ((parsed.analysis as Record<string, unknown>).preset) as string;
-      expect(preset).toBe(g.caseId === "INT_FALSE" ? nativeFalsePreset : "config/analysis_presets/default.yaml");
+      expect(preset).toBe(g.caseId === "INT_FALSE" ? nativeFalsePreset : nativeWebPreset);
       names.push(parsed.name as string);
     }
     expect(names).toHaveLength(6);
