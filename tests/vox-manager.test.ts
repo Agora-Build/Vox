@@ -99,6 +99,7 @@ const SERVICE_DIGEST = `sha256:${"b".repeat(64)}`;
 function mockDeployment(name: string) {
   const repository = name === "vox-core" ? "vox" : name;
   fs.writeFileSync(path.join(dir, "bin", "docker"), `#!/bin/bash
+${CAPTURE_CHILD_ENV}
 echo "docker $*" >> "$VM_LOG"
 case "$1 \${2:-}" in
   'container ls') if [ -n "\${VM_EXISTS:-}" ]; then echo ${PREVIOUS_SERVICE_ID}; fi ;;
@@ -149,6 +150,7 @@ case "$1 \${2:-}" in
     echo ready ;;
   'run --rm')
     case "\${!#}" in
+      --check) [ -z "\${VM_SONDAD_PREFLIGHT_FAIL:-}" ] ;;
       backup)
         printf '18\\n%s\\nVOX_BACKUP_DATABASE=postgresql://vox@vox-db/vox\\nPGPASSWORD=fixture-password\\n' '${"a".repeat(64)}' ;;
       state)
@@ -399,6 +401,65 @@ describe("Core deployment and env preflight", () => {
     expect(result.out).toContain(message);
     expect(result.out).not.toContain("secret-value");
     expect(result.calls).toBe("");
+  });
+});
+
+describe("naturalness scorer deployment", () => {
+  const token = "fixture-scorer-secret";
+  const writeEnv = (contents: string, mode = 0o600) =>
+    fs.writeFileSync(path.join(dir, "vox-eval-sondad.env"), contents, { mode });
+
+  it("checks both services before cutover and starts the pinned scorer on the host network", () => {
+    mockDeployment("vox-eval-sondad");
+    writeEnv(`VOX_SONDAD_TOKEN=${token}\nLITERAL=$(touch "$VM_EXECUTED")\n`);
+    const result = run(["vox_eval_sondad"], { env: { VOX_SONDAD_TOKEN: "inherited-secret" } });
+    expect(result.status).toBe(0);
+    const image = `ghcr.io/agora-build/vox-eval-sondad@${SERVICE_DIGEST}`;
+    expect(result.calls).toContain(`docker run --rm --pull=never --network host --env-file vox-eval-sondad.env ${image} --check`);
+    expect(result.calls).toContain(`--network host --env-file vox-eval-sondad.env ${image}`);
+    expect(result.calls.indexOf(" --check")).toBeLessThan(result.calls.indexOf("docker create"));
+    expect(result.calls.indexOf(`docker exec ${NEW_SERVICE_ID} node /app/sondad.mjs --check`))
+      .toBeLessThan(result.calls.indexOf(`docker rename ${NEW_SERVICE_ID} vox-eval-sondad`));
+    expect(result.calls + result.out).not.toContain(token);
+    expect(result.childEnvs.flatMap((child) => child.environment).some((item) => item.startsWith("VOX_SONDAD_TOKEN="))).toBe(false);
+    expect(fs.existsSync(executed)).toBe(false);
+  });
+
+  it("selects a private network and image digest from an alternate env file", () => {
+    mockDeployment("vox-eval-sondad");
+    const digest = `sha256:${"a".repeat(64)}`;
+    const file = path.join(dir, "scorer config.env");
+    fs.writeFileSync(file, `VOX_SONDAD_TOKEN=${token}\nVOX_SONDAD_NETWORK=private-sonda\nVOX_SONDAD_VERSION=${digest}\n`, { mode: 0o600 });
+    const result = run(["vox_eval_sondad", "--env", file]);
+    expect(result.status).toBe(0);
+    expect(result.calls).toContain(`--network private-sonda --env-file ${file} ghcr.io/agora-build/vox-eval-sondad@${digest}`);
+  });
+
+  it("rejects a group-readable scorer env file before accessing Docker", () => {
+    writeEnv(`VOX_SONDAD_TOKEN=${token}\n`, 0o640);
+    const result = run(["vox_eval_sondad"]);
+    expect(result.status).toBe(1);
+    expect(result.out).toContain("Use 0600 or 0400");
+    expect(result.calls).toBe("");
+  });
+
+  it("leaves the running scorer in service when the replacement fails preflight", () => {
+    mockDeployment("vox-eval-sondad");
+    writeEnv(`VOX_SONDAD_TOKEN=${token}\n`);
+    const result = run(["vox_eval_sondad"], { env: { VM_EXISTS: "1", VM_SONDAD_PREFLIGHT_FAIL: "1" } });
+    expect(result.status).toBe(1);
+    expect(result.out).toContain("Scorer preflight failed");
+    expect(result.calls).not.toMatch(/docker (create|stop|rename)/);
+  });
+
+  it("restores the previous scorer when the replacement exits at startup", () => {
+    mockDeployment("vox-eval-sondad");
+    writeEnv(`VOX_SONDAD_TOKEN=${token}\n`);
+    const result = run(["vox_eval_sondad"], { env: { VM_EXISTS: "1", VM_NEW_STATE: "exited" } });
+    expect(result.status).toBe(1);
+    expect(result.calls).toContain(`docker rm -f ${NEW_SERVICE_ID}`);
+    expect(result.calls).toContain(`docker update --restart always ${PREVIOUS_SERVICE_ID}`);
+    expect(result.calls).toContain(`docker start ${PREVIOUS_SERVICE_ID}`);
   });
 });
 

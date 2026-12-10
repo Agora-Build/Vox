@@ -4,4 +4,5 @@ RUN apt-get update && apt-get install -y --no-install-recommends ffmpeg \
 WORKDIR /app
 COPY vox_eval_sondad/sondad.mjs ./
 USER node
+RUN node --check sondad.mjs
 ENTRYPOINT ["node", "sondad.mjs"]

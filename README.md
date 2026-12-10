@@ -291,6 +291,7 @@ Keep migration SQL plain (`CREATE TABLE`, `ALTER TABLE`); each migration runs ex
 | `./scripts/vox-manager.sh [vox_agent] [--env env-file]` | Install, upgrade or roll back eval agent and/or clash runner containers |
 | `./scripts/vox-manager.sh vox [--env path/to/vox-core.env]` | Install Core on a Docker host with an existing Vox database |
 | `./scripts/vox-manager.sh broker auth-session` or `./scripts/vox-manager.sh broker rest` | Install a broker on the Core network |
+| `./scripts/vox-manager.sh vox_eval_sondad` | Install or upgrade the naturalness scorer on a [Sonda GPU host](docs/DEPLOYMENT.md#deploy-the-naturalness-scorer) |
 | `./scripts/vox-manager.sh self` | Update the management script itself, without touching containers |
 
 Core reads `vox-core.env` by default. Set `VOX_CORE_VERSION` to pin the image or

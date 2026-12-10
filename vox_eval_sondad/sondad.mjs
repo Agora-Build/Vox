@@ -35,6 +35,16 @@ async function request(base, path, options, signal, timeout = 30_000) {
   return response;
 }
 
+async function readProfile(sonda, signal) {
+  const response = await request(sonda, "/v1/profiles", {}, signal, 5000);
+  const { profiles } = await response.json();
+  const profile = Array.isArray(profiles) && profiles.find((entry) => entry?.id === PROFILE);
+  if (typeof profile?.version !== "string" || !profile.version.trim()) {
+    throw new Error(`Profile ${PROFILE} is unavailable`);
+  }
+  return profile;
+}
+
 async function downloadRecording(vox, jobPath, recording, output, headers, signal) {
   const response = await request(vox, jobPath, { headers }, signal, 5 * 60_000);
   const checksum = createHash("sha256");
@@ -120,9 +130,7 @@ async function work(vox, sonda, auth, claim, stop) {
   let temp;
   try {
     temp = await mkdtemp(join(tmpdir(), "vox-naturalness-"));
-    const profiles = await request(sonda, "/v1/profiles", {}, signal);
-    const profile = (await profiles.json()).profiles?.find((entry) => entry.id === PROFILE);
-    if (!profile?.version) throw new Error("Sonda profile vox_naturalness is unavailable");
+    const profile = await readProfile(sonda, signal);
     const scores = [];
     for (const [index, recording] of claim.recordings.entries()) {
       const source = join(temp, "source");
@@ -154,6 +162,15 @@ async function main() {
   }
   const headers = { Authorization: `Bearer ${token}` };
   const stop = new AbortController();
+  if (process.argv[2] === "--check" && process.argv.length === 3) {
+    const response = await request(vox, `${VOX_JOB_PATH}/ready`, { headers }, stop.signal, 5000)
+      .catch((error) => { throw new Error(`Core readiness check failed: ${error.message}`); });
+    if (response.status !== 204) throw new Error("Core did not return the scorer readiness response");
+    await readProfile(sonda, stop.signal)
+      .catch((error) => { throw new Error(`Sonda readiness check failed: ${error.message}`); });
+    return;
+  }
+  if (process.argv.length > 2) throw new Error("Usage: sondad.mjs [--check]");
   process.once("SIGTERM", () => stop.abort());
   process.once("SIGINT", () => stop.abort());
   while (!stop.signal.aborted) {
