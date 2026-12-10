@@ -98,6 +98,12 @@ async function currentClaim(req: Request) {
 export function registerVoiceNaturalnessRoutes(app: Express) {
   const base = "/api/vox-eval-sondad/jobs";
   app.use(base, requireWorker);
+  app.get(`${base}/ready`, async (_req, res, next) => {
+    try {
+      await pool.query("SELECT 1 FROM eval_voice_jobs LIMIT 0");
+      res.sendStatus(204);
+    } catch (error) { next(error); }
+  });
   app.post(`${base}/claim`, async (_req, res, next) => {
     try {
       const lease = randomUUID();

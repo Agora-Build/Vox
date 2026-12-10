@@ -359,6 +359,20 @@ points are in [Agent credentials](../designs/agent-credentials-design.md).
 
 ## Agent Voice Naturalness
 
+```mermaid
+flowchart TD
+    Job["Vox Core starts an EvalFlow job"] --> Record["Phase 1 · vox-eval-agentd records the call"]
+    Record --> Analyze["aeval measures timing, transcribes and checks the capture"]
+    Analyze --> Core["Core stores results and recording artifacts"]
+    Core --> Details["Job Details shows Phase 1 findings"]
+    Core --> Queue["Core queues naturalness when artifacts are ready"]
+    Queue --> Worker["Phase 2b · vox-eval-sondad claims and renews a lease"]
+    Worker --> Clip["Extract agent audio from aeval's turn spans"]
+    Clip --> Sonda["Sonda scores the clips with UTMOS"]
+    Sonda --> WorkerResult["vox-eval-sondad submits scores to Core"]
+    WorkerResult --> Details
+```
+
 The aeval v0.5.6 daemon selects `web_native.yaml` for the historical web
 `default.yaml` preset in soundcard mode and `web_hook.yaml` in browser-hook
 mode. Explicit custom presets and the dedicated `INT_FALSE` and phone
@@ -368,32 +382,56 @@ Inspect the selected preset and STT outcome in `analysis/metrics.json` and the
 turn evidence in `analysis/reply_evidence.json`. To replay only capture checks,
 run `aeval analyze SESSION --signal-integrity-only` on the saved session.
 
-To enable background naturalness scoring, apply Core schema 74 and set the same
-`VOX_SONDAD_TOKEN` on every Core replica and on the trusted scoring hosts. Vox
-queues eligible new results when their recording artifacts are uploaded. Each
-`vox-eval-sondad` instance claims one job at a time and renews its lease while
-scoring. It connects outbound to Core over HTTPS and needs no published port.
+### Deploy the naturalness scorer
 
-On an RTX 3090 or 5090 host, run Sonda with a GPU-compatible build and the
-`vox_naturalness` profile under `vox_eval_sondad/profiles/` installed in
-Sonda's profile directory. Use a private Sonda endpoint reachable from the
-worker. The profile uses Sonda's acoustic models. The worker extracts mono
-agent speech from aeval's recorded channel and turn spans, then reads the
-UTMOS-based naturalness score from Sonda. Vox displays per-turn scores and
-their duration-weighted job score on a 0-10 scale.
-
-Build and run the worker from the repository root:
+1. Deploy Core with schema 74, recording artifact storage, and an aeval v0.5.6
+   daemon. Generate `VOX_SONDAD_TOKEN` with `openssl rand -hex 32` and set the
+   same value on every Core replica and on the trusted scoring hosts. With a
+   manager deployment, set it in `vox-core.env` and run `./vox-manager.sh vox`.
+2. Install Sonda's CUDA build and model bundle on the GPU host. Use a driver
+   and build that support that host's GPU. Install Vox's `vox_naturalness`
+   profile into the Sonda checkout's `profiles/` directory or the directory
+   configured by `SONDA_PROFILES_DIR`. [Sonda install instructions](https://github.com/Agora-Build/Sonda#install)
+3. On a Linux host running Sonda directly, start Sonda from its checkout.
+   Replace `/path/to/Vox` with the Vox checkout that contains the profile.
 
 ```bash
-docker build -f vox_eval_sondad/Dockerfile -t vox-eval-sondad .
-docker run -d --name vox-eval-sondad --restart unless-stopped \
-  --env-file vox-eval-sondad.env vox-eval-sondad
+install -Dm644 /path/to/Vox/vox_eval_sondad/profiles/vox_naturalness/profile.toml \
+  "${SONDA_PROFILES_DIR:-profiles}/vox_naturalness/profile.toml"
+SONDA_CUDA=1 ./scripts/local-dev-run.sh --judge-url=
 ```
 
-Set `VOX_SERVER` to the Core origin (default `https://vox.agora.build`).
-Set `SONDA_URL` to Sonda's private address as reached by the container. If
-Sonda is in another container, attach both to the same private Docker network.
-Store the Core token in `vox-eval-sondad.env` with mode `0600`.
+Create `vox-eval-sondad.env` next to the manager, substitute the Core token, and
+set the file mode to `0600`.
+
+```dotenv
+VOX_SERVER=https://vox.agora.build
+SONDA_URL=http://127.0.0.1:8765
+VOX_SONDAD_TOKEN=replace-with-the-token-configured-on-core
+VOX_SONDAD_NETWORK=host
+```
+
+```bash
+chmod 600 vox-eval-sondad.env
+./vox-manager.sh self
+./vox-manager.sh vox_eval_sondad
+```
+
+Run the same command for an upgrade. The manager pulls
+`ghcr.io/agora-build/vox-eval-sondad` after the image is published. If the
+package is private, sign in on the worker host with `docker login ghcr.io`.
+The manager verifies Core authorization and the
+Sonda profile before cutover, and restores the previous worker on startup
+failure. Set `VOX_SONDAD_VERSION` to pin a tag or digest. If Sonda runs in
+Docker, set `VOX_SONDAD_NETWORK` to its private Docker network and set
+`SONDA_URL` to its service address, such as `http://sonda:8765`.
+The worker connects outbound and publishes no port. Sonda runs the GPU models.
+An interrupted scoring job can be reclaimed when its lease expires.
+
+Run an EvalFlow with an agent reply and wait for artifact upload. In Job
+Details, check **Agent Voice Naturalness** for the score out of 10, rated-turn
+coverage, and per-turn results. Check Sonda's runtime logs or the GPU monitor
+to confirm the model used CUDA on the target host.
 
 ## Environment Variables
 
@@ -1024,6 +1062,7 @@ Update the manager on each host with `./vox-manager.sh self`.
 | Auth-session broker | `./vox-manager.sh broker auth-session` | `vox-auth-session-broker.env` | `VOX_BROKER_VERSION` |
 | REST broker | `./vox-manager.sh broker rest` | `vox-rest-broker.env` | `VOX_BROKER_VERSION` |
 | Eval agent and Clash runner | `./vox-manager.sh vox_agent` | `vox-agent.env` | `EVAL_VERSION`, `CLASH_VERSION` |
+| Naturalness scorer | `./vox-manager.sh vox_eval_sondad` | `vox-eval-sondad.env` | `VOX_SONDAD_VERSION` |
 
 Use `--env` for a different file. Each version setting accepts an official image
 tag or `sha256:` manifest digest and defaults to `latest`. Pin the versions for

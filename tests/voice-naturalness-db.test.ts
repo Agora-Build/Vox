@@ -62,6 +62,10 @@ describe.skipIf(!process.env.DATABASE_URL)("voice naturalness queue", () => {
   });
 
   it("claims only once, fences expired workers, and stores only a valid completion", async () => {
+    const ready = "/api/vox-eval-sondad/jobs/ready";
+    expect((await fetch(base + ready)).status).toBe(401);
+    expect((await fetch(base + ready, { headers: auth })).status).toBe(204);
+    expect((await getVoiceNaturalness(resultId))?.status).toBe("queued");
     expect((await fetch(base + claimPath, { method: "POST" })).status).toBe(401);
     const responses = await Promise.all([1, 2].map(() => fetch(base + claimPath, { method: "POST", headers: auth })));
     expect(responses.map((response) => response.status).sort()).toEqual([200, 204]);
