@@ -1,0 +1,109 @@
+import type { Express } from "express";
+import { z } from "zod";
+import type { ManagedPostEvalWorker } from "@shared/post-eval";
+import { requireAdmin, requireAuth } from "./auth";
+import { generateSecureToken, hashToken, pool } from "./storage";
+
+const nameSchema = z.object({ name: z.string().trim().min(1).max(80) });
+const changeSchema = z.discriminatedUnion("action", [
+  z.object({ action: z.literal("set-enabled"), enabled: z.boolean() }),
+  z.object({ action: z.literal("rotate") }),
+  z.object({ action: z.literal("revoke") }),
+]);
+
+async function listWorkers(onlyEnabled: boolean) {
+  const { rows } = await pool.query<ManagedPostEvalWorker>(`
+    SELECT w.id, w.name, w.enabled, w.token_hash IS NOT NULL AS "hasToken",
+      w.last_seen_at AS "lastSeenAt",
+      CASE WHEN NOT w.enabled THEN 'offline'
+        WHEN EXISTS (SELECT 1 FROM eval_voice_jobs q WHERE q.worker_id = w.id
+          AND q.status = 'running' AND q.lease_until > now()) THEN 'busy'
+        WHEN w.last_seen_at > now() - interval '60 seconds' THEN 'online'
+        ELSE 'offline' END AS status
+    FROM post_eval_workers w
+    WHERE NOT $1::boolean OR w.enabled
+    ORDER BY w.name, w.id
+  `, [onlyEnabled]);
+  return rows;
+}
+
+async function changeWorker(id: number, input: z.infer<typeof changeSchema>) {
+  const action = input.action;
+  const enabled = input.action === "set-enabled" ? input.enabled : null;
+  const token = action === "rotate" ? `pe_${generateSecureToken()}` : undefined;
+  const client = await pool.connect();
+  try {
+    await client.query("BEGIN");
+    const { rows: [worker] } = await client.query<{ id: number; name: string }>(`
+      UPDATE post_eval_workers
+      SET token_hash = CASE WHEN $2 = 'set-enabled' THEN token_hash ELSE $3 END,
+          enabled = CASE WHEN $2 = 'revoke' THEN false ELSE COALESCE($4, enabled) END,
+          last_seen_at = CASE WHEN $2 <> 'set-enabled' OR NOT COALESCE($4, true) THEN NULL ELSE last_seen_at END
+      WHERE id = $1 AND ($4 IS DISTINCT FROM true OR token_hash IS NOT NULL)
+      RETURNING id, name
+    `, [id, action, token ? hashToken(token) : null, enabled]);
+    if (worker && enabled !== true) {
+      // Read the jobs after locking the worker so a claim that just committed
+      // is visible to this statement.
+      await client.query(`
+        UPDATE eval_voice_jobs
+        SET status = 'queued', worker_id = NULL, lease_id = NULL, lease_until = NULL,
+            available_at = now(), attempts = GREATEST(attempts - 1, 0)
+        WHERE worker_id = $1 AND status = 'running'
+      `, [id]);
+    }
+    await client.query("COMMIT");
+    return worker ? { ...worker, token } : undefined;
+  } catch (error) {
+    await client.query("ROLLBACK");
+    throw error;
+  } finally {
+    client.release();
+  }
+}
+
+export function registerPostEvalWorkerRoutes(app: Express) {
+  app.get("/api/post-eval/workers", requireAuth, async (_req, res, next) => {
+    try {
+      const workers = await listWorkers(true);
+      res.set("Cache-Control", "private, no-store").json(workers.map(({ id, name, status }) => ({ id, name, status })));
+    } catch (error) { next(error); }
+  });
+
+  const base = "/api/admin/post-eval/workers";
+  app.get(base, requireAuth, requireAdmin, async (_req, res, next) => {
+    try {
+      res.set("Cache-Control", "private, no-store").json(await listWorkers(false));
+    } catch (error) { next(error); }
+  });
+
+  app.post(base, requireAuth, requireAdmin, async (req, res, next) => {
+    try {
+      const input = nameSchema.safeParse(req.body);
+      if (!input.success) return void res.status(400).json({ error: "Enter a worker name from 1 to 80 characters." });
+      const token = `pe_${generateSecureToken()}`;
+      const { rows: [worker] } = await pool.query<{ id: number; name: string }>(`
+        INSERT INTO post_eval_workers (name, token_hash) VALUES ($1, $2) RETURNING id, name
+      `, [input.data.name, hashToken(token)]);
+      res.set("Cache-Control", "private, no-store").status(201).json({ ...worker, token });
+    } catch (error) { next(error); }
+  });
+
+  app.patch(`${base}/:id`, requireAuth, requireAdmin, async (req, res, next) => {
+    try {
+      const id = z.coerce.number().int().positive().max(2_147_483_647).safeParse(req.params.id);
+      const input = changeSchema.safeParse(req.body);
+      if (!id.success || !input.success) return void res.status(400).json({ error: "Invalid worker change." });
+      const worker = await changeWorker(id.data, input.data);
+      if (!worker) {
+        const exists = await pool.query("SELECT 1 FROM post_eval_workers WHERE id = $1", [id.data]);
+        return void res.status(exists.rowCount ? 409 : 404).json({
+          error: exists.rowCount ? "Issue a new token before enabling this worker." : "Worker not found.",
+        });
+      }
+      res.set("Cache-Control", "private, no-store");
+      if (worker.token) res.json(worker);
+      else res.sendStatus(204);
+    } catch (error) { next(error); }
+  });
+}

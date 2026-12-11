@@ -384,10 +384,10 @@ run `aeval analyze SESSION --signal-integrity-only` on the saved session.
 
 ### Deploy the naturalness scorer
 
-1. Deploy Core with schema 74, recording artifact storage, and an aeval v0.5.6
-   daemon. Generate `VOX_SONDAD_TOKEN` with `openssl rand -hex 32` and set the
-   same value on every Core replica and on the trusted scoring hosts. With a
-   manager deployment, set it in `vox-core.env` and run `./vox-manager.sh vox`.
+1. Deploy Core with schema 75, recording artifact storage, and an aeval v0.5.6
+   daemon. As an admin, open **Console > Post-Eval**, create a named worker,
+   and keep the one-time token for that host. Issue a separate token for each
+   deployment. Core replicas share the workers and token hashes in PostgreSQL.
 2. Install Sonda's CUDA build and model bundle on the GPU host. Use a driver
    and build that support that host's GPU. Install Vox's `vox_naturalness`
    profile into the Sonda checkout's `profiles/` directory or the directory
@@ -401,13 +401,13 @@ install -Dm644 /path/to/Vox/vox_eval_sondad/profiles/vox_naturalness/profile.tom
 SONDA_CUDA=1 ./scripts/local-dev-run.sh --judge-url=
 ```
 
-Create `vox-eval-sondad.env` next to the manager, substitute the Core token, and
+Create `vox-eval-sondad.env` next to the manager, substitute the worker token, and
 set the file mode to `0600`.
 
 ```dotenv
 VOX_SERVER=https://vox.agora.build
 SONDA_URL=http://127.0.0.1:8765
-VOX_SONDAD_TOKEN=replace-with-the-token-configured-on-core
+VOX_SONDAD_TOKEN=replace-with-the-token-from-console-post-eval
 VOX_SONDAD_NETWORK=host
 ```
 
@@ -427,6 +427,11 @@ Docker, set `VOX_SONDAD_NETWORK` to its private Docker network and set
 `SONDA_URL` to its service address, such as `http://sonda:8765`.
 The worker connects outbound and publishes no port. Sonda runs the GPU models.
 An interrupted scoring job can be reclaimed when its lease expires.
+
+Every signed-in user can see the enabled fleet. Admins can disable a worker,
+revoke its token, or issue a replacement from the worker's action menu.
+Update that deployment's env file and run the manager again after rotation.
+Core releases its active job so another worker can claim it.
 
 Run an EvalFlow with an agent reply and wait for artifact upload. In Job
 Details, check **Agent Voice Naturalness** for the score out of 10, rated-turn

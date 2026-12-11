@@ -630,7 +630,7 @@ deploy_sondad() (
     read_deployment_env "$file" Scorer config
     [[ ${config[VOX_SONDAD_TOKEN]:-} =~ ^[^[:space:]]+$ &&
        ${config[VOX_SONDAD_TOKEN]} != *\"* && ${config[VOX_SONDAD_TOKEN]} != *\'* ]] \
-        || core_error 'Set VOX_SONDAD_TOKEN to the unquoted token configured on Core.'
+        || core_error 'Set VOX_SONDAD_TOKEN to the unquoted token from Console > Post-Eval.'
     version=${config[VOX_SONDAD_VERSION]:-latest}
     valid_image_version "$version" || core_error 'VOX_SONDAD_VERSION must be a Docker image tag or sha256 manifest digest.'
     network=${config[VOX_SONDAD_NETWORK]:-host}
