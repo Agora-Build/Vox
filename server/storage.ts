@@ -86,6 +86,7 @@ import {
   evalJobs,
   evalResults,
   evalVoiceJobs,
+  postEvalWorkers,
   apiKeys,
   pricingConfig,
   paymentMethods,
@@ -3723,7 +3724,11 @@ export class DatabaseStorage {
         .set({ artifactUrl, artifactFiles, artifactStatus: 'uploaded' })
         .where(eq(evalResults.evalJobId, evalJobId));
       if (voice?.inputs.length) {
-        await tx.insert(evalVoiceJobs).values({ evalResultId: voice.resultId, inputs: voice.inputs }).onConflictDoNothing();
+        const [enabledWorker] = await tx.select({ id: postEvalWorkers.id }).from(postEvalWorkers)
+          .where(eq(postEvalWorkers.enabled, true)).limit(1);
+        if (enabledWorker) {
+          await tx.insert(evalVoiceJobs).values({ evalResultId: voice.resultId, inputs: voice.inputs }).onConflictDoNothing();
+        }
       }
     });
   }

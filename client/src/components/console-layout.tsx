@@ -180,6 +180,13 @@ export default function ConsoleLayout({ children }: ConsoleLayoutProps) {
   });
 
   navItems.push({
+    title: "Post-Eval",
+    url: "/console/post-eval",
+    icon: AudioWaveform,
+    active: location === "/console/post-eval",
+  });
+
+  navItems.push({
     title: "Clash",
     url: "/console/clash",
     icon: Swords,
