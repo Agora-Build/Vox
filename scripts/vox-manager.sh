@@ -638,6 +638,8 @@ deploy_sondad() (
     # Optional: the Sonda the worker scores with (for example its image digest), stored with every score.
     [[ -z ${config[SONDA_VERSION]:-} || ${config[SONDA_VERSION]} =~ ^[A-Za-z0-9][A-Za-z0-9._:/@+-]{0,199}$ ]] \
         || core_error 'SONDA_VERSION must be an image reference, tag or version (letters, digits and . _ : / @ + -).'
+    [[ -n ${config[SONDA_VERSION]:-} ]] \
+        || echo "WARNING: SONDA_VERSION is not set in $file; scores won't record which Sonda produced them. Set it to the Sonda image you run."
     command -v docker >/dev/null || core_error 'Docker is required to deploy the naturalness scorer.'
     docker network inspect -- "$network" >/dev/null || core_error "Check the scorer's Docker network $network before deploying."
     find_deployed_service "$component" "ghcr.io/agora-build/$component" || core_error 'Could not identify the existing scorer container.'

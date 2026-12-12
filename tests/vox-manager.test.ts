@@ -436,6 +436,21 @@ describe("naturalness scorer deployment", () => {
     expect(result.calls).toContain(`--network private-sonda --env-file ${file} ghcr.io/agora-build/vox-eval-sondad@${digest}`);
   });
 
+  it("warns, without failing, when SONDA_VERSION is not set", () => {
+    const warning = "WARNING: SONDA_VERSION is not set in vox-eval-sondad.env; scores won't record which Sonda produced them.";
+    mockDeployment("vox-eval-sondad");
+    writeEnv(`VOX_SONDAD_TOKEN=${token}\n`);
+    const unset = run(["vox_eval_sondad"]);
+    expect(unset.status).toBe(0);
+    expect(unset.out).toContain(warning);
+    expect(unset.calls).toContain("node /app/sondad.mjs --check");
+    mockDeployment("vox-eval-sondad");
+    writeEnv(`VOX_SONDAD_TOKEN=${token}\nSONDA_VERSION=ghcr.io/agora-build/sonda:v3.1.0-cuda\n`);
+    const set = run(["vox_eval_sondad"]);
+    expect(set.status).toBe(0);
+    expect(set.out).not.toContain("SONDA_VERSION is not set");
+  });
+
   it("rejects a SONDA_VERSION that is not an image reference or version before accessing Docker", () => {
     writeEnv(`VOX_SONDAD_TOKEN=${token}\nSONDA_VERSION=latest cuda\n`);
     const result = run(["vox_eval_sondad"]);
