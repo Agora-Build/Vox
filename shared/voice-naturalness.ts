@@ -53,12 +53,14 @@ export function agentSpeechSeconds(turn: Pick<VoiceTurn, "spans">): number {
  * SONDA_VERSION, typically the Sonda image reference.
  */
 export const VOICE_SCORER_ID = "sonda-utmos-batch-v1";
+/** SONDA_VERSION: an image reference, tag or version (the worker and vox-manager.sh check the same pattern). */
+export const VOICE_SONDA_VERSION_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._:/@+-]{0,199}$/;
 export const voiceScorerSchema = z.object({
   id: z.literal(VOICE_SCORER_ID),
   schemaVersion: z.string().regex(/^\d{1,4}(\.\d{1,4}){0,3}$/),
   model: z.string().min(1).max(64).regex(/^[\x20-\x7e]+$/),
   device: z.enum(["cuda", "cpu", "mixed"]).nullable(),
-  sondaVersion: z.string().regex(/^[A-Za-z0-9][A-Za-z0-9._:/@+-]{0,199}$/).optional(),
+  sondaVersion: z.string().regex(VOICE_SONDA_VERSION_PATTERN).optional(),
 }).strict();
 export type VoiceScorer = z.infer<typeof voiceScorerSchema>;
 
