@@ -1,6 +1,7 @@
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import type { RecordingAnalysis } from "@shared/recording-analysis";
 import type { VoiceNaturalness } from "@shared/voice-naturalness";
+import { voiceStatusText } from "@/lib/post-eval-status";
 
 function TimeLink({ file, seconds, playAt }: {
   file: string;
@@ -19,12 +20,12 @@ export function EvalRecordingInsights({ recordings, voice, playAt }: {
   playAt?: (file: string, seconds: number) => void;
 }) {
   return <>
-    <Card>
+    {/* No card at all for results without capture evidence (legacy and phone results). */}
+    {recordings.length > 0 && <Card>
       <CardHeader className="pb-2">
         <CardTitle className="text-sm">Audio Capture</CardTitle>
       </CardHeader>
       <CardContent className="space-y-3 text-sm">
-        {!recordings.length && <p className="text-muted-foreground">Capture checks unavailable.</p>}
         {recordings.map((recording) => {
           const checks = Object.entries(recording.signal?.checks ?? {});
           const issueTurns = recording.turns.filter((turn) =>
@@ -59,15 +60,11 @@ export function EvalRecordingInsights({ recordings, voice, playAt }: {
           </div>;
         })}
       </CardContent>
-    </Card>
+    </Card>}
     {voice && <Card>
       <CardHeader className="pb-2">
         <CardTitle className="text-sm">Agent Voice Naturalness</CardTitle>
-        <CardDescription>
-          {voice.result ? `${voice.result.ratedTurns} of ${voice.result.eligibleTurns} agent turns rated by UTMOS` :
-            voice.status === "queued" ? "Queued for scoring" :
-            voice.status === "running" ? "Scoring in progress" : "Scoring unavailable"}
-        </CardDescription>
+        <CardDescription>{voiceStatusText(voice)}</CardDescription>
       </CardHeader>
       {voice.result && <CardContent className="space-y-3">
         <p className="text-2xl font-semibold tabular-nums">{voice.result.score === null ? "Unavailable" : `${voice.result.score.toFixed(1)} / 10`}</p>

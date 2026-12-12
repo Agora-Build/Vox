@@ -47,6 +47,9 @@ test("a finished eval job shows its result: cards, turns and transcripts", async
       await expect(page.getByText(metric, { exact: true }).locator("..")).toContainText("N/A");
     }
     await expect(page.getByText("Naturalness", { exact: true }).locator("..")).not.toContainText("/5");
+    // No capture evidence (legacy and phone results): no Audio Capture card at all.
+    await expect(page.getByText("Audio Capture", { exact: true })).toHaveCount(0);
+    await expect(page.getByText("Capture checks unavailable.")).toHaveCount(0);
   } finally {
     await pool.query("DELETE FROM eval_jobs WHERE id = $1", [job.id]);
   }

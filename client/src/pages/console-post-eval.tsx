@@ -1,6 +1,6 @@
 import { useState } from "react";
 import { useMutation, useQuery } from "@tanstack/react-query";
-import { Copy, MoreHorizontal, Plus } from "lucide-react";
+import { Copy, MoreHorizontal, Plus, RotateCcw } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
@@ -11,10 +11,11 @@ import { Label } from "@/components/ui/label";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { useToast } from "@/hooks/use-toast";
 import { apiRequest, queryClient } from "@/lib/queryClient";
-import type { ManagedPostEvalWorker, PostEvalWorker } from "@shared/post-eval";
+import type { ManagedPostEvalWorker, PostEvalQueue, PostEvalWorker } from "@shared/post-eval";
 
 const fleetPath = "/api/post-eval/workers";
 const adminPath = "/api/admin/post-eval/workers";
+const queuePath = "/api/admin/post-eval/queue";
 const labels = { online: "Online", busy: "Scoring", offline: "Offline" };
 
 type Change =
@@ -56,6 +57,23 @@ export default function ConsolePostEval({ isAdmin, userId }: { isAdmin: boolean;
     },
     onError: (error: Error) => {
       toast({ title: "Could not update Post-Eval worker", description: error.message, variant: "destructive" });
+    },
+  });
+
+  const queue = useQuery<PostEvalQueue>({
+    queryKey: [queuePath, userId],
+    queryFn: async () => (await apiRequest("GET", queuePath)).json(),
+    enabled: isAdmin,
+    refetchInterval: 15000,
+  });
+  const retry = useMutation({
+    mutationFn: async () => (await apiRequest("POST", `${queuePath}/retry-failed`)).json() as Promise<{ requeued: number }>,
+    onSuccess: ({ requeued }) => {
+      toast({ title: requeued === 1 ? "Requeued 1 scoring job" : `Requeued ${requeued} scoring jobs` });
+      void queryClient.invalidateQueries({ queryKey: [queuePath] });
+    },
+    onError: (error: Error) => {
+      toast({ title: "Could not requeue failed scoring jobs", description: error.message, variant: "destructive" });
     },
   });
 
@@ -127,6 +145,31 @@ export default function ConsolePostEval({ isAdmin, userId }: { isAdmin: boolean;
           </Table>}
       </CardContent>
     </Card>
+
+    {isAdmin && <Card>
+      <CardHeader className="flex flex-row flex-wrap items-start justify-between gap-3 space-y-0">
+        <div className="space-y-1">
+          <CardTitle>Agent voice naturalness queue</CardTitle>
+          <CardDescription>
+            A job fails after three attempts that fail on its own recording. Outages of Sonda or artifact storage do not count;
+            workers return those jobs to the queue.
+          </CardDescription>
+        </div>
+        <Button variant="outline" onClick={() => retry.mutate()} disabled={retry.isPending || !queue.data?.failed}>
+          <RotateCcw className="mr-2 h-4 w-4" /> Retry failed
+        </Button>
+      </CardHeader>
+      <CardContent>
+        {queue.isError ? <p role="alert" className="text-sm">Could not load the queue.</p>
+          : <dl className="grid grid-cols-3 gap-4 text-sm sm:max-w-md">
+            {([["Queued", "queued"], ["Scoring", "running"], ["Failed", "failed"]] as const).map(([label, key]) =>
+              <div key={key}>
+                <dt className="text-muted-foreground">{label}</dt>
+                <dd className="text-2xl font-semibold tabular-nums" data-testid={`post-eval-queue-${key}`}>{queue.data?.[key] ?? "–"}</dd>
+              </div>)}
+          </dl>}
+      </CardContent>
+    </Card>}
 
     {isAdmin && <>
       <Dialog open={creating} onOpenChange={(open) => { if (!change.isPending) setCreating(open); }}>

@@ -1,0 +1,83 @@
+import { test, expect, type Page } from "@playwright/test";
+
+/**
+ * Post-Eval in the console: how a job page describes agent voice naturalness
+ * scoring that is waiting (never "in progress" for a claim that stopped
+ * renewing), and the admin's Retry failed action on the Post-Eval page.
+ */
+
+const BASE = "http://localhost:5000";
+
+async function login(page: Page) {
+  await page.goto(`${BASE}/login`);
+  await page.fill('input[type="email"]', "admin@vox.local");
+  await page.fill('input[type="password"]', "admin123456");
+  await page.click('button[type="submit"]');
+  await page.waitForURL(/console/);
+}
+
+async function seed(voice: { status: string; attempts: number; leaseExpired?: boolean }) {
+  const { storage, pool } = await import("../../server/storage");
+  const adminId = (await pool.query("SELECT id FROM users WHERE email = $1", ["admin@vox.local"])).rows[0].id as number;
+  const provider = (await storage.getAllProviders())[0];
+  const job = await storage.createEvalJob({
+    evalFlowId: null, triggerType: 2, evalSetId: null, createdBy: adminId, siteId: null, targetRegion: null, targetTier: null, config: {},
+    snapshot: { provider: { id: provider.id, name: provider.name, platformId: null }, evalFlow: null, evalSet: null, creatorPlan: null } as any,
+    status: "completed", priority: 0, retryCount: 0, maxRetries: 3,
+  } as any);
+  const recordingId = `sha256:${"b".repeat(64)}`;
+  const result = await storage.createEvalResult({
+    evalJobId: job.id, providerId: provider.id, siteId: null, responseLatencyMedian: 900,
+    rawData: { recording_analysis: [{ file: "recordings/session.wav", recordingId, agentChannel: 1,
+      signal: { schema: "aeval.signal_integrity.v1", recording_id: recordingId, detector_version: "1",
+        checks: { clipping: { status: "checked", findings: [] } } },
+      turns: [{ id: `${recordingId}:turn:0`, index: 0, speech: "present", transcript: "available", agentSpans: [{ start_s: 1, end_s: 2 }] }] }] },
+  } as any);
+  const inputs = [{ name: "recordings/session.wav", key: `jobs/${job.id}/recordings/session.wav`, size: 10, recordingId, agentChannel: 1,
+    turns: [{ id: `${recordingId}:turn:0`, startS: 1, endS: 2, spans: [{ startS: 1, endS: 2 }] }] }];
+  await pool.query(`
+    INSERT INTO eval_voice_jobs (eval_result_id, status, inputs, attempts, lease_id, lease_until)
+    VALUES ($1, $2, $3, $4, CASE WHEN $5 THEN gen_random_uuid() END, CASE WHEN $5 THEN now() - interval '1 minute' END)
+  `, [result.id, voice.status, JSON.stringify(inputs), voice.attempts, !!voice.leaseExpired]);
+  return { pool, jobId: job.id, resultId: result.id };
+}
+
+test("a job whose scoring claim stopped renewing reads as queued, not in progress", async ({ page }) => {
+  test.skip(!process.env.DATABASE_URL, "needs the dev DB");
+  test.setTimeout(60_000);
+  const { pool, jobId } = await seed({ status: "running", attempts: 1, leaseExpired: true });
+  try {
+    const enabled = (await pool.query("SELECT count(*)::int AS n FROM post_eval_workers WHERE enabled")).rows[0].n as number;
+    await login(page);
+    await page.goto(`${BASE}/console/eval-jobs/${jobId}`);
+    await expect(page.getByText("Audio Capture", { exact: true })).toBeVisible();
+    await expect(page.getByText("Clipping · None detected")).toBeVisible();
+    await expect(page.getByText("Agent Voice Naturalness", { exact: true })).toBeVisible();
+    await expect(page.getByText(enabled
+      ? "Queued again: the previous scoring attempt stopped responding"
+      : "Queued, but no Post-Eval worker is enabled to score it")).toBeVisible();
+    await expect(page.getByText("Scoring in progress")).toHaveCount(0);
+    // The unmeasured eval_results.naturalness stays its own N/A row.
+    await expect(page.getByText("Naturalness", { exact: true }).locator("..")).toContainText("N/A");
+  } finally {
+    await pool.query("DELETE FROM eval_jobs WHERE id = $1", [jobId]);
+  }
+});
+
+test("an admin requeues failed scoring jobs from the Post-Eval page", async ({ page }) => {
+  test.skip(!process.env.DATABASE_URL, "needs the dev DB");
+  test.setTimeout(60_000);
+  const { pool, jobId, resultId } = await seed({ status: "failed", attempts: 3 });
+  try {
+    await login(page);
+    await page.goto(`${BASE}/console/post-eval`);
+    await expect(page.getByText("Agent voice naturalness queue")).toBeVisible();
+    await expect(page.getByTestId("post-eval-queue-failed")).not.toHaveText(/^(0|–)$/);
+    await page.getByRole("button", { name: "Retry failed" }).click();
+    await expect(page.getByText(/^Requeued \d+ scoring jobs?$/).first()).toBeVisible();
+    const { rows: [row] } = await pool.query("SELECT status, attempts FROM eval_voice_jobs WHERE eval_result_id = $1", [resultId]);
+    expect(row).toEqual({ status: "queued", attempts: 0 });
+  } finally {
+    await pool.query("DELETE FROM eval_jobs WHERE id = $1", [jobId]);
+  }
+});
