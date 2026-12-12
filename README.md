@@ -115,6 +115,13 @@ hour, and fails only after 20 such releases, about 14 hours of continuous
 failure. Admins see jobs released repeatedly on **Console > Post-Eval**, where
 **Retry failed** gives them a fresh run (#306). See [Agent Voice Naturalness](docs/DEPLOYMENT.md#agent-voice-naturalness).
 
+**Where eval recordings go.** Eval-run recordings from all completed jobs,
+private and organization jobs included, are sent to the Vox-managed Post-Eval
+workers, which send each recording's agent channel on to Sonda for scoring.
+Recordings uploaded to **Tools > Analyze** are excluded. There is no per-user
+opt-out yet (owner decision 2026-12-12); it will be revisited when users can
+add their own workers (#305).
+
 ---
 
 ## Supported Providers
