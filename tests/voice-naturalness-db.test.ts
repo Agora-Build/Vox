@@ -1,5 +1,6 @@
 import express from "express";
-import { Readable } from "node:stream";
+import { Readable, Writable } from "node:stream";
+import { pipeline } from "node:stream/promises";
 import type { AddressInfo } from "node:net";
 import type { Server } from "node:http";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
@@ -11,7 +12,11 @@ await vi.hoisted(async () => {
   }
 });
 
-const storageObject = vi.hoisted(() => ({ mode: "ok" as "ok" | "missing" | "down" | "resized" | "guarded" | "system-denied" }));
+const storageObject = vi.hoisted(() => ({
+  mode: "ok" as "ok" | "missing" | "down" | "resized" | "guarded" | "system-denied" | "custom",
+  // mode "custom": the object to return (a body and maybe a ContentLength).
+  custom: undefined as undefined | (() => { body: import("node:stream").Readable; contentLength?: number }),
+}));
 vi.mock("../server/s3", async (original) => ({
   // The real artifactStorageFailure classifies what this stub throws.
   ...await original<typeof import("../server/s3")>(),
@@ -25,13 +30,15 @@ vi.mock("../server/s3", async (original) => ({
     if (storageObject.mode === "system-denied") {
       throw Object.assign(new Error("Access Denied"), { name: "AccessDenied", $metadata: { httpStatusCode: 403 } });
     }
+    if (storageObject.mode === "custom") return { ...storageObject.custom!(), close: () => {} };
     return { body: Readable.from([Buffer.from("wav")]), contentLength: storageObject.mode === "resized" ? 4 : 3, close: () => {} };
   },
 }));
 
 import { pool, storage } from "../server/storage";
 import { registerPostEvalWorkerRoutes } from "../server/post-eval-workers";
-import { getVoiceNaturalness, registerVoiceNaturalnessRoutes, summarizeNaturalness, voiceInputs } from "../server/voice-naturalness";
+import { exactSize, getVoiceNaturalness, registerVoiceNaturalnessRoutes, summarizeNaturalness, voiceInputs } from "../server/voice-naturalness";
+import { VOICE_AUDIO_LIMIT } from "../shared/voice-naturalness";
 
 describe.skipIf(!process.env.DATABASE_URL)("voice naturalness queue", () => {
   let base: string;
@@ -400,6 +407,91 @@ describe.skipIf(!process.env.DATABASE_URL)("voice naturalness queue", () => {
       expect((await get(0)).status).toBe(503); // system storage refusing Core: an outage for every job
     } finally {
       storageObject.mode = "ok";
+    }
+  });
+
+  it("passes on exactly the recorded size and never a byte past it", async () => {
+    const through = async (chunks: string[], size: number) => {
+      const out: string[] = [];
+      const error = await pipeline(Readable.from(chunks.map((chunk) => Buffer.from(chunk))), exactSize(size),
+        new Writable({ write(chunk, _encoding, callback) { out.push(String(chunk)); callback(); } }))
+        .then(() => undefined, (caught: Error) => caught.message);
+      return { out: out.join(""), error };
+    };
+    expect(await through(["w", "av"], 3)).toEqual({ out: "wav", error: undefined });
+    expect(await through(["wav", "x"], 3)).toEqual({ out: "wav", error: "Recording is longer than its recorded 3 bytes" });
+    expect(await through(["wa", "vx"], 3)).toEqual({ out: "wa", error: "Recording is longer than its recorded 3 bytes" });
+    expect(await through(["w", "a"], 3)).toEqual({ out: "wa", error: "Recording ended at 2 of its recorded 3 bytes" });
+  });
+
+  it("holds a recording without a ContentLength to its recorded size, and breaks the body on any mismatch", async () => {
+    const worker = await liveWorker();
+    const id = await seedJob(); // a 3-byte recording
+    const claim = (await claimAs(worker.auth))!;
+    const headers = { ...worker.auth, "X-Vox-Voice-Lease": claim.lease };
+    // Read the whole body: the bytes that arrived, and whether it ended cleanly. A mismatch
+    // found before the first byte went out closes the connection before any status.
+    const download = async () => {
+      const chunks: Buffer[] = [];
+      let status: number | undefined;
+      let broken = false;
+      try {
+        const response = await fetch(`${base}/api/vox-eval-sondad/jobs/${id}/recordings/0`, { headers });
+        status = response.status;
+        for await (const chunk of response.body!) chunks.push(Buffer.from(chunk));
+      } catch { broken = true; }
+      return { status, body: Buffer.concat(chunks).toString(), broken };
+    };
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      storageObject.mode = "custom";
+      // Exactly the recorded size passes, however it is chunked.
+      storageObject.custom = () => ({ body: Readable.from([Buffer.from("w"), Buffer.from("av")]) });
+      expect(await download()).toEqual({ status: 200, body: "wav", broken: false });
+
+      // Longer than recorded: cut off at the recorded size, not at VOICE_AUDIO_LIMIT, and the
+      // bucket's stream (endless here) is not drained.
+      let pulled = 0;
+      let closed = false;
+      storageObject.custom = () => ({
+        body: Readable.from((function* () {
+          try {
+            yield Buffer.from("wav");
+            for (;;) { pulled++; yield Buffer.alloc(64 * 1024, 1); }
+          } finally { closed = true; }
+        })()),
+      });
+      const long = await download();
+      expect(long.broken).toBe(true);
+      expect(long.body.length).toBeLessThanOrEqual(3);
+      await vi.waitFor(() => expect(closed).toBe(true));
+      expect(pulled).toBeLessThan(64);
+      // Over by one byte within a single chunk.
+      storageObject.custom = () => ({ body: Readable.from([Buffer.from("wavx")]) });
+      expect((await download()).broken).toBe(true);
+
+      // Shorter than recorded: the stream ends cleanly at the bucket, but the worker must not see a clean end.
+      storageObject.custom = () => ({ body: Readable.from([Buffer.from("w"), Buffer.from("a")]) });
+      expect(await download()).toMatchObject({ broken: true });
+      storageObject.custom = () => ({ body: Readable.from([]) });
+      expect((await download()).broken).toBe(true);
+      expect(warn.mock.calls.flat().join("\n")).toContain(`Download of result ${id}'s recording stopped: Recording ended at 2 of its recorded 3 bytes`);
+
+      // A matching ContentLength doesn't excuse a short body either.
+      storageObject.custom = () => ({ body: Readable.from([Buffer.from("wa")]), contentLength: 3 });
+      expect((await download()).broken).toBe(true);
+
+      // A recorded size outside the inputs' bounds is refused before any byte is read.
+      storageObject.custom = () => ({ body: Readable.from([Buffer.from("wav")]) });
+      for (const size of [VOICE_AUDIO_LIMIT + 1, 0, 2.5]) {
+        await pool.query("UPDATE eval_voice_jobs SET inputs = jsonb_set(inputs, '{0,size}', $2::jsonb) WHERE eval_result_id = $1",
+          [id, JSON.stringify(size)]);
+        expect((await download()).status, String(size)).toBe(422);
+      }
+    } finally {
+      storageObject.mode = "ok";
+      storageObject.custom = undefined;
+      warn.mockRestore();
     }
   });
 });

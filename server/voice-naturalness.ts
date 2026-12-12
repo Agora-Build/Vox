@@ -13,6 +13,32 @@ import { previewArtifact } from "./artifact-preview";
 import { artifactStorageFailure, getArtifactObjectStream } from "./s3";
 import { hashToken, pool } from "./storage";
 
+/** The stored recording turned out longer or shorter than the size aeval recorded. */
+class RecordingSizeError extends Error {
+  name = "RecordingSizeError";
+}
+
+/**
+ * Pass through exactly `size` bytes: fail as soon as more arrive (the chunk
+ * that overshoots is not passed on, and the source is no longer read) and
+ * fail at the end if fewer did.
+ * The download route uses it on every recording, including when the bucket
+ * sent no ContentLength to check first.
+ */
+export function exactSize(size: number): Transform {
+  let bytes = 0;
+  return new Transform({
+    transform(chunk: Buffer, _encoding, callback) {
+      bytes += chunk.length;
+      if (bytes > size) return callback(new RecordingSizeError(`Recording is longer than its recorded ${size} bytes`));
+      callback(null, chunk);
+    },
+    flush(callback) {
+      callback(bytes === size ? null : new RecordingSizeError(`Recording ended at ${bytes} of its recorded ${size} bytes`));
+    },
+  });
+}
+
 const LEASE_SECONDS = 90;
 const MAX_ATTEMPTS = VOICE_MAX_ATTEMPTS;
 /** A per-job failure waits this long before another attempt. */
@@ -263,18 +289,27 @@ export function registerVoiceNaturalnessRoutes(app: Express) {
       try {
         // 422, not 409: the stored file differs from the recorded evidence
         // (a per-job failure), whereas 409 always means the lease is gone.
-        if (object.contentLength != null && object.contentLength !== recording.size) return void res.sendStatus(422);
+        // A size outside the inputs' bounds (never queued that way) is refused
+        // the same way, so the cap below is always a real number of at most
+        // VOICE_AUDIO_LIMIT bytes (the absolute ceiling).
+        if (!Number.isSafeInteger(recording.size) || recording.size <= 0 || recording.size > VOICE_AUDIO_LIMIT
+          || (object.contentLength != null && object.contentLength !== recording.size)) return void res.sendStatus(422);
         res.set({ "Content-Type": "application/octet-stream", "Cache-Control": "private, no-store" });
-        let bytes = 0;
-        const limit = new Transform({
-          transform(chunk: Buffer, _encoding, callback) {
-            bytes += chunk.length;
-            callback(bytes <= VOICE_AUDIO_LIMIT ? null : new Error("Recording too large"), chunk);
-          },
-        });
-        await pipeline(object.body, limit, res, { signal: controller.signal });
+        // The bucket need not send a ContentLength, so the stream itself is
+        // held to the recorded size. Once bytes have gone out the status can't
+        // change: a mismatch (or a storage error) destroys the response, so the
+        // worker sees a broken body, never a clean end — chunked encoding only
+        // ends after every byte checked out — and releases the job. Its own
+        // size and SHA-256 check remains the backstop.
+        await pipeline(object.body, exactSize(recording.size), res, { signal: controller.signal });
+      } catch (error) {
+        if (error instanceof RecordingSizeError) console.warn(`[post-eval] Download of result ${claim.id}'s recording stopped: ${error.message}`);
+        throw error;
       } finally { object.close(); }
-    } catch (error) { if (!res.headersSent && !res.destroyed) next(error); }
+    } catch (error) {
+      if (!res.headersSent && !res.destroyed) next(error);
+      else if (!res.destroyed) res.destroy();
+    }
     finally {
       clearTimeout(timer);
       res.off("close", close);
