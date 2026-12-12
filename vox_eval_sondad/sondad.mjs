@@ -407,6 +407,7 @@ function strictlyInside(union, t) {
  * windows per request) is one request carrying the spans as they are. A longer
  * one is cut into chunks within the limits, each cut placed where it splits no
  * turn if possible, else between two spans of one turn, else through a span.
+ * A cut chunk starts at its first span and ends at its last one.
  * Every span sent is re-based to its chunk's start; a turn split across chunks
  * appears in each, with the seconds of speech it was sent there.
  * @param {Array<{ spans: Span[] }>} turns @param {number} totalFrames
@@ -503,7 +504,11 @@ export function planBatches(turns, totalFrames) {
       if (cut !== undefined) break;
     }
     const end = Math.min(limit, Math.max(start + 1, Math.round((cut ?? budgetS) * SPEECH_RATE)));
-    add(start, end, remaining);
+    // The chunk ends where the last span it carries ends, not at the cut: the
+    // silence up to the next turn is not uploaded. add() clips the spans to
+    // the shortened chunk, so none passes its frames / rate.
+    const sentEndS = Math.max(0, ...clip(remaining, start, end).flatMap((turn) => turn.spans.map((span) => span.end_s)));
+    add(start, Math.min(end, Math.max(start + 1, start + Math.ceil(sentEndS * SPEECH_RATE))), remaining);
     cursor = end;
   }
   return batches;
