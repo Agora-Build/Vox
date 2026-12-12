@@ -42,6 +42,28 @@ releases its current claim for retry. Admin interruptions preserve the
 scoring retry budget. A revoked worker needs a new token before it can be
 enabled again.
 
+## Failures and retries
+
+A worker checks Sonda before it claims, so an outage leaves the queue alone.
+After a claim, the worker separates infrastructure failures from failures of
+the job. Sonda unreachable, overloaded or timing out, artifact storage
+unavailable, or the worker shutting down: it releases the lease with a
+validated reason, and Core requeues the job after a short delay without
+spending an attempt. A missing or changed recording, invalid input, or an
+unusable score: it reports a failure with a validated reason, which counts
+toward the job's three attempts, as does a lease that expires. An expired
+lease reads as queued or failed, never as in progress. Admins can requeue
+every failed job with a fresh budget (**Retry failed**), independent of any
+worker.
+
+## Data flow
+
+Recordings stay in the job creator's artifact storage. The worker downloads
+each recording through Core with its lease, checks it against aeval's
+evidence, and sends the agent's speech to its Sonda. Core stores only the
+scores. Recordings of every eligible job go to the Vox-managed fleet; a
+per-user opt-out awaits an owner decision.
+
 ## Future worker scopes
 
 Premium+ personal workers can extend this registry with owner-scoped tokens

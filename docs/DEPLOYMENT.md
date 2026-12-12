@@ -7,7 +7,7 @@ For an existing Docker deployment, follow the
 
 ## Account Sessions And Browser Assistance (Schema 72)
 
-Upgrade the auth-session brokers first to the images built with aeval v0.5.6
+Upgrade the auth-session brokers first to the images built with aeval v0.5.5
 and matching runtime data, then deploy Core/schema 72, then upgrade eval-agent
 daemons. New brokers still handle old Core's legacy mint requests (no checkpoint
 grant); old brokers do not implement checkpoint receipts and cannot serve managed
@@ -382,6 +382,16 @@ Inspect the selected preset and STT outcome in `analysis/metrics.json` and the
 turn evidence in `analysis/reply_evidence.json`. To replay only capture checks,
 run `aeval analyze SESSION --signal-integrity-only` on the saved session.
 
+**Latency comparability.** Default web runs in soundcard mode (the pinned
+aeval's default audio mode) now analyze with `web_native`: browser-event VAD
+is off, turn timing uses the native recording's timebase, and the user's
+speech is detected with energy VAD. `default.yaml` used browser events.
+Mainline response and interrupt latencies measured before and after this
+deploy may therefore not be directly comparable, even for the same EvalFlow.
+Each result records the preset per recording (`recording_analysis[].preset`
+in the result's raw data, from aeval's `analysis_execution.preset`), so
+compare runs that used the same preset.
+
 ### Deploy the naturalness scorer
 
 1. Deploy Core with schema 75, recording artifact storage, and an aeval v0.5.6
@@ -418,15 +428,53 @@ chmod 600 vox-eval-sondad.env
 ```
 
 Run the same command for an upgrade. The manager pulls
-`ghcr.io/agora-build/vox-eval-sondad` after the image is published. If the
-package is private, sign in on the worker host with `docker login ghcr.io`.
+`ghcr.io/agora-build/vox-eval-sondad` once CI has published it from `main`.
+GitHub creates a new GHCR package as **private**: after the first publish, an
+organization owner must set the `vox-eval-sondad` package's visibility to
+public (GitHub > Agora-Build > Packages > vox-eval-sondad > Package settings),
+like the other Vox images. Until then, sign in on the worker host with
+`docker login ghcr.io`.
 The manager verifies Core authorization and the
 Sonda profile before cutover, and restores the previous worker on startup
 failure. Set `VOX_SONDAD_VERSION` to pin a tag or digest. If Sonda runs in
 Docker, set `VOX_SONDAD_NETWORK` to its private Docker network and set
 `SONDA_URL` to its service address, such as `http://sonda:8765`.
 The worker connects outbound and publishes no port. Sonda runs the GPU models.
-An interrupted scoring job can be reclaimed when its lease expires.
+
+`SONDA_URL` carries agent speech, so plain `http://` is accepted only when
+Sonda's address is loopback or private: `127.0.0.0/8`, `::1`, RFC 1918
+(`10/8`, `172.16/12`, `192.168/16`), link-local (`169.254/16`, `fe80::/10`)
+or IPv6 unique-local (`fc00::/7`). A host name, such as a Docker service name,
+must resolve only to such addresses. Any other Sonda needs `https://`. The
+worker refuses to start otherwise and names the address it rejected.
+`VOX_SERVER` needs `https://` outside loopback.
+
+**Data flow.** Recordings stay in the job creator's artifact storage (their own
+bucket when configured, otherwise the system bucket). A Vox-managed worker
+with a current lease downloads each recording through Core
+(`/api/vox-eval-sondad/jobs/:id/recordings/:index`; Core streams it from
+storage and the worker checks its size and SHA-256 against aeval's evidence),
+cuts the agent channel's speech for each turn and sends that audio to its
+Sonda over `SONDA_URL`. Sonda returns scores; the worker reports them to Core
+and deletes its temporary files. Vox stores only the scores (per turn, with the
+turn's time span, and per recording). Workers are Vox-managed: while at least
+one worker is enabled, every completed eval job (never an analysis) whose
+uploaded recording has aeval turn evidence with an agent channel is queued
+for the fleet. There is no per-user opt-out yet.
+
+**Failures and retries.** The worker checks Sonda before claiming, so a Sonda
+outage leaves the queue untouched; the worker backs off (up to five minutes)
+and logs once until Sonda answers again. A job interrupted by an outage after
+it was claimed (Sonda unreachable, overloaded or timing out, artifact storage
+unavailable, or the worker shutting down) is released back to the queue
+without spending an attempt. Failures caused by the job itself (a missing or
+changed recording, invalid input, a rejected clip, an unexpected Sonda profile
+or score) count toward its three attempts, as does a lease that expires
+because a worker stopped responding; a lease renewal is retried once before
+the worker gives up a job. Admins see the queue on **Console > Post-Eval** and
+can **Retry failed** to requeue every failed job with a fresh attempt budget,
+independent of any worker. Core logs each release and failure reason
+(`[post-eval] ...`); the worker logs causes by error name and message.
 
 Every signed-in user can see the enabled fleet. Admins can disable a worker,
 revoke its token, or issue a replacement from the worker's action menu.
