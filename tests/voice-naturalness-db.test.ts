@@ -35,7 +35,7 @@ vi.mock("../server/s3", async (original) => ({
   },
 }));
 
-import { pool, storage } from "../server/storage";
+import { hashToken, pool, storage } from "../server/storage";
 import { registerPostEvalWorkerRoutes } from "../server/post-eval-workers";
 import { exactSize, getVoiceNaturalness, registerVoiceNaturalnessRoutes, summarizeNaturalness, voiceInputs } from "../server/voice-naturalness";
 import {
@@ -540,6 +540,67 @@ describe.skipIf(!process.env.DATABASE_URL)("voice naturalness queue", () => {
     }
     expect(await claimAs(worker.auth)).toBeUndefined();
     expect((await row(held)).status).toBe("failed");
+  });
+
+  it("refuses an unknown or disabled worker token without taking a pooled connection", async () => {
+    const worker = await liveWorker();
+    const id = await seedJob();
+    const { rows: [disabled] } = await pool.query(
+      "INSERT INTO post_eval_workers (name, token_hash, enabled) VALUES ('Vox GPU disabled', $1, false) RETURNING id",
+      [hashToken(`pe_${"d".repeat(64)}`)]);
+    const lease = "f41ea640-9989-4e15-b4f1-0a47d1c2263d";
+    const routes: Array<[string, string]> = [
+      ["GET", "/api/vox-eval-sondad/jobs/ready"], ["POST", claimPath], ["POST", `/api/vox-eval-sondad/jobs/${id}/renew`],
+      ["GET", `/api/vox-eval-sondad/jobs/${id}/recordings/0`], ["POST", `/api/vox-eval-sondad/jobs/${id}/complete`],
+    ];
+    // pg's pool.query checks a client out with a callback and returns it after
+    // the one statement; a transaction holds one from pool.connect() with no
+    // arguments. Only the latter counts here.
+    const connect = vi.spyOn(pool, "connect");
+    const held = () => connect.mock.calls.filter((args) => args.length === 0).length;
+    try {
+      for (const token of [`pe_${"1".repeat(64)}`, `pe_${"d".repeat(64)}`]) {
+        for (const [method, path] of routes) {
+          const response = await fetch(base + path, { method, headers: {
+            Authorization: `Bearer ${token}`, "X-Vox-Voice-Lease": lease, "Content-Type": "application/json",
+          }, body: method === "POST" ? JSON.stringify({ released: true, reason: "worker-stopping" }) : undefined });
+          expect(response.status, `${method} ${path}`).toBe(401);
+        }
+      }
+      expect(held()).toBe(0);
+      // A valid token goes on to the locked transaction.
+      expect((await fetch(base + "/api/vox-eval-sondad/jobs/ready", { headers: worker.auth })).status).toBe(204);
+      expect(held()).toBe(1);
+    } finally {
+      connect.mockRestore();
+      await pool.query("DELETE FROM post_eval_workers WHERE id = $1", [disabled.id]);
+    }
+  });
+
+  it("refuses a token revoked while its request waits for the worker lock", async () => {
+    const created = await (await manage("POST", adminPath, admin, { name: "Vox GPU revoked" })).json();
+    const headers = { Authorization: `Bearer ${created.token}` };
+    const client = await pool.connect();
+    let ready: Promise<Response> | undefined;
+    try {
+      await client.query("BEGIN");
+      const { rows: [{ pid }] } = await client.query("SELECT pg_backend_pid() AS pid");
+      await client.query("SELECT 1 FROM post_eval_workers WHERE id = $1 FOR UPDATE", [created.id]);
+      // The plain check passes; the request then waits here for the worker lock.
+      ready = fetch(base + "/api/vox-eval-sondad/jobs/ready", { headers });
+      await vi.waitFor(async () => {
+        await client.query("SELECT pg_stat_clear_snapshot()");
+        const { rowCount } = await client.query("SELECT 1 FROM pg_stat_activity WHERE $1 = ANY(pg_blocking_pids(pid))", [pid]);
+        expect(rowCount).toBe(1);
+      });
+      await client.query("UPDATE post_eval_workers SET token_hash = NULL, enabled = false WHERE id = $1", [created.id]);
+      await client.query("COMMIT");
+      expect((await ready).status).toBe(401);
+    } finally {
+      await client.query("ROLLBACK");
+      client.release();
+      await ready;
+    }
   });
 
   it("never hands an analysis to a worker, even with a queue row", async () => {
