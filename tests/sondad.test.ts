@@ -464,6 +464,44 @@ describe("Core and Sonda over HTTP", () => {
     }
   });
 
+  it("sends the scores once more after a Core blip, and releases the job when Core still does not take them", async () => {
+    const wav = stereoWav(4);
+    serveBatches(() => ({ body: sondaReport({ 0: okTurn(70) }) }));
+    const scored = { scorer: { id: SCORER_ID, schemaVersion: "1.0", model: "UTMOS22 Strong", device: "cuda", sondaVersion }, scores: [[7]] };
+    const attempt = (...answers: Array<number | "drop">) => {
+      core.calls.length = 0;
+      logs.length = 0;
+      core.routes.set(`GET ${jobPath}/recordings/0`, serve(wav));
+      core.routes.set(`POST ${jobPath}/renew`, status(204));
+      core.routes.set(`POST ${jobPath}/complete`, (req, res) => {
+        const answer = answers.shift() ?? 204;
+        if (answer === "drop") return void req.socket.destroy(); // a network error
+        res.statusCode = answer;
+        res.end();
+      });
+      return work({ vox: core.url, sonda: sonda.url, auth, stop: new AbortController().signal, log, sondaVersion,
+        claim: batchClaim(wav, [[[1, 2]]]), completeRetryMs: 10 });
+    };
+    expect(await attempt(502, 204)).toEqual({ outcome: "completed" });
+    expect(completions()).toEqual([scored, scored]);
+    expect(logs.join("\n")).toContain("completion failed (HttpError: HTTP 502); retrying once");
+    expect(await attempt("drop", 204)).toEqual({ outcome: "completed" });
+    expect(completions()).toEqual([scored, scored]);
+    // Still not taken: Core's outage, so the job is released rather than failed, and the scores are not reported as a failure.
+    expect(await attempt(503, 500)).toEqual({ outcome: "released", reason: "core-unavailable" });
+    expect(completions()).toEqual([scored, scored, { released: true, reason: "core-unavailable" }]);
+    expect(await attempt("drop", "drop")).toEqual({ outcome: "released", reason: "core-unavailable" });
+    expect(completions()).toEqual([scored, scored, { released: true, reason: "core-unavailable" }]);
+    // A 409 on the second send: the first may have landed, and the lease is gone either way.
+    expect(await attempt(502, 409)).toEqual({ outcome: "lease-lost" });
+    expect(completions()).toEqual([scored, scored]);
+    // Only Core not answering is retried: a refusal of the scores is still this job's failure.
+    expect(await attempt(400)).toEqual({ outcome: "failed", reason: "invalid-score" });
+    expect(completions()).toEqual([scored, { failed: true, reason: "invalid-score" }]);
+    expect(await attempt(413)).toEqual({ outcome: "failed", reason: undefined });
+    expect(completions()).toEqual([scored, { failed: true }]);
+  });
+
   it("decodes recordings only in the containers Core queues, refusing any other FFmpeg demuxer", async () => {
     // Real FFmpeg: the recording containers previewArtifact accepts decode; other containers, and
     // playlists that would open other files, are refused before anything reaches Sonda.

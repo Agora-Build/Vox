@@ -287,11 +287,11 @@ describe.skipIf(!process.env.DATABASE_URL)("voice naturalness queue", () => {
     expect(await getVoiceNaturalness(id)).toMatchObject({ status: "queued", stalled: false, fleet: "online" });
     // The lease is gone: the release cannot be replayed.
     expect((await report(claim, worker.auth, { released: true, reason: "scorer-unavailable" })).status).toBe(409);
-    // Repeated outages never fail the job.
-    for (let i = 0; i < 5; i++) {
+    // Repeated outages never fail the job, whichever service was down.
+    for (const reason of ["storage-unavailable", "core-unavailable", "worker-stopping", "storage-unavailable", "core-unavailable"]) {
       await pool.query("UPDATE eval_voice_jobs SET available_at = now() WHERE eval_result_id = $1", [id]);
       const again = (await claimAs(worker.auth))!;
-      expect((await report(again, worker.auth, { released: true, reason: "storage-unavailable" })).status).toBe(204);
+      expect((await report(again, worker.auth, { released: true, reason })).status, reason).toBe(204);
     }
     expect(await row(id)).toMatchObject({ status: "queued", attempts: 0 });
   });
