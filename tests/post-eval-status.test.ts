@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { jobDetailRefetchInterval, POST_COMPLETION_POLL_MS, scorerText, voiceStatusText } from "../client/src/lib/post-eval-status";
+import { jobDetailRefetchInterval, POST_COMPLETION_POLL_MS, releasedOftenText, scorerText, voiceStatusText } from "../client/src/lib/post-eval-status";
 import type { VoiceNaturalness, VoiceScorer } from "../shared/voice-naturalness";
 
 const scorer: VoiceScorer = { id: "sonda-utmos-batch-v1", schemaVersion: "1.0", model: "UTMOS22 Strong", device: "cuda" };
@@ -52,8 +52,18 @@ describe("voice scoring status text", () => {
     expect(voiceStatusText({ status: "queued", fleet: "offline", result: null })).toBe("Queued; no Post-Eval worker is online right now");
     expect(voiceStatusText({ status: "queued", fleet: "online", result: null })).toBe("Queued for scoring");
     expect(voiceStatusText({ status: "failed", result: null })).toBe("Scoring failed after repeated attempts");
+    expect(voiceStatusText({ status: "failed", failureReason: "released-too-often", result: null }))
+      .toBe("Scoring kept failing for reasons outside this recording; an admin can retry it.");
     expect(voiceStatusText({ status: "completed", result: { score: 7.5, ratedTurns: 2, eligibleTurns: 3, scorer, recordings: [] } }))
       .toBe("2 of 3 agent turns rated by UTMOS");
+  });
+
+  it("tells admins in plain words how many jobs keep being released and why", () => {
+    expect(releasedOftenText({ jobs: 4, reason: "storage-unavailable" })).toBe("4 jobs keep being released: storage unavailable");
+    expect(releasedOftenText({ jobs: 1, reason: "scorer-unavailable" })).toBe("1 job keeps being released: Sonda unavailable");
+    expect(releasedOftenText({ jobs: 2, reason: "core-unavailable" })).toBe("2 jobs keep being released: Core not taking scores");
+    expect(releasedOftenText({ jobs: 2, reason: "worker-stopping" })).toBe("2 jobs keep being released: worker shutting down");
+    expect(releasedOftenText(null)).toBeNull();
   });
 
   it("names the scorer beneath a score, quietly, and nothing for results stored before it was recorded", () => {

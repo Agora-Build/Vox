@@ -398,7 +398,7 @@ The scorer has two parts on one GPU host: Sonda, which runs UTMOS, and the
 `vox-eval-sondad` worker, which takes jobs from Core and calls Sonda's batch
 endpoint. `vox-manager.sh` deploys only the worker; run Sonda yourself.
 
-1. Deploy Core with schema 75, recording artifact storage, and an aeval v0.5.6
+1. Deploy Core with schema 76, recording artifact storage, and an aeval v0.5.6
    daemon. As an admin, open **Console > Post-Eval**, create a named worker,
    and keep the one-time token for that host. Issue a separate token for each
    deployment. Core replicas share the workers and token hashes in PostgreSQL.
@@ -553,7 +553,13 @@ not configured); Core not taking the scores (a network error or 5xx on the
 completion, sent once more after 2 s); or the worker shutting down. Core holds
 a released job back for 60 s; the worker takes the next job after its normal
 5 s idle delay and does not back off for a release (an outage of Sonda itself
-is caught by the readiness check, which does back off). Failures caused by the
+is caught by the readiness check, which does back off). Core counts each
+release with its reason and time (schema 76, `0075_eval_voice_job_releases.sql`:
+`eval_voice_jobs.releases`, `last_release_reason`, `last_released_at`), and the
+20th release fails the job with `released-too-often`; otherwise a job released
+on every try would wait forever (#306). Because Core holds each released job
+back 60 s, an outage of about 20 minutes or more can fail waiting jobs this
+way; **Retry failed** brings them back. Failures caused by the
 job itself count toward its three attempts: a missing or changed recording,
 the job owner's own bucket refusing the download (400/401/403 such as
 AccessDenied or SignatureDoesNotMatch, or an endpoint the SSRF guard refuses;
@@ -564,17 +570,24 @@ each recording download to the size aeval recorded: when the bucket reports a
 different length, Core answers 422 (a changed recording); when it reports
 none, Core stops at the first byte past that size, or at an early end, and
 breaks the connection rather than ending the response. The worker cannot tell
-a broken transfer from a storage outage, so it releases the job, and its own
-size and SHA-256 check stays the backstop. Admins see the
+a broken transfer from a storage outage, so it releases the job (one that
+breaks on every try ends at the release cap), and its own size and SHA-256
+check stays the backstop. Admins see the
 queue on **Console > Post-Eval** and can **Retry failed** to requeue every
-failed job with a fresh attempt budget, independent of any worker. Core logs
-each release and failure reason (`[post-eval] ...`); the worker logs causes by
-error name and message.
+failed job with fresh attempts and a zero release count, independent of any
+worker. The queue card also says how many waiting jobs workers have released
+three or more times, with their most common recent reason, for example
+"4 jobs keep being released: storage unavailable". Only admins see release
+details; Job Details for a job failed this way says only that scoring kept
+failing for reasons outside the recording and that an admin can retry it.
+Core logs each release and failure reason (`[post-eval] ...`); the worker logs
+causes by error name and message.
 
 Every signed-in user can see the enabled fleet. Admins can disable a worker,
 revoke its token, or issue a replacement from the worker's action menu.
 Update that deployment's env file and run the manager again after rotation.
-Core releases its active job so another worker can claim it.
+Core releases its active job so another worker can claim it; that does not
+count toward the job's release cap.
 
 #### Verify on the GPU host
 

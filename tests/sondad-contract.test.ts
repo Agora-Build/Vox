@@ -60,6 +60,10 @@ describe("vox-eval-sondad and Core agree", () => {
     expect(voiceFailureSchema.safeParse(JSON.parse(JSON.stringify({ failed: true, reason: undefined }))).success).toBe(true);
     const used = new Set(constructions.map(({ reason }) => literal(reason)).filter(Boolean));
     expect([...VOICE_RELEASE_REASONS].filter((reason) => !used.has(reason))).toEqual([]);
+    // Core's own failure reason (too many releases) is never the worker's to report, and refused from it.
+    expect(VOICE_FAILURE_REASONS).toContain("released-too-often");
+    expect(used.has("released-too-often")).toBe(false);
+    expect(voiceFailureSchema.safeParse({ failed: true, reason: "released-too-often" }).success).toBe(false);
   });
 
   it("on the recording containers: every audio extension Core queues has a demuxer on the worker's FFmpeg list", () => {

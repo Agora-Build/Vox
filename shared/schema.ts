@@ -821,6 +821,11 @@ export const evalVoiceJobs = pgTable("eval_voice_jobs", {
   attempts: integer("attempts").notNull().default(0),
   availableAt: timestamp("available_at", { withTimezone: true }).notNull().defaultNow(),
   result: jsonb("result"),
+  // Worker releases (infrastructure failures, no attempt spent) since the job
+  // was queued or last retried; VOICE_MAX_RELEASES of them fail it (#306).
+  releases: integer("releases").notNull().default(0),
+  lastReleaseReason: varchar("last_release_reason", { length: 40 }),
+  lastReleasedAt: timestamp("last_released_at", { withTimezone: true }),
 }, (table) => ({
   queueIdx: index("eval_voice_jobs_queue_idx").on(table.availableAt, table.evalResultId)
     .where(sql`${table.status} IN ('queued', 'running')`),
