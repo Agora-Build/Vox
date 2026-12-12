@@ -528,31 +528,34 @@ load. A failed check claims nothing; the worker backs off (up to five minutes)
 and logs once until Sonda answers again. The worker logs a warning when Sonda
 runs UTMOS on the CPU.
 
-**Data flow.** Recordings stay in the job creator's artifact storage (their own
-bucket when configured, otherwise the system bucket). Following the owner's
-decision of 2026-12-12, recordings from all completed eval jobs (never an
-analysis), private and organization jobs included, go to the Vox-managed
-Post-Eval workers and on to their Sonda when the result has aeval turn
-evidence with an agent channel. Core queues such a result whenever Post-Eval
-is set up, meaning at least one worker still holds a token, enabled or
-disabled: with every worker disabled, or the only one's token being replaced,
-the job waits in the queue and Job Details says no Post-Eval worker is enabled
-to score it. An instance that never created a worker, or revoked every worker,
-queues nothing. The eval agent that ran the job supplies the turn evidence, so
-Core does not queue a result with more than 200 recordings, or with a
-recording of more than 1,000 agent turns (Core logs `[post-eval] Result N not
-queued for scoring: ...`). Both limits are far beyond what aeval writes (one
-recording per run of about five samples, about one turn per sample), and the
-eval result itself is stored as usual. A worker with a
-current lease downloads each recording through Core
-(`/api/vox-eval-sondad/jobs/:id/recordings/:index`; Core streams it from
-storage and the worker checks its size and SHA-256 against aeval's evidence),
-sends Sonda only the agent channel with the turns' speech spans, reports the
-scores to Core and deletes its temporary files. Sonda's batch path keeps
-nothing; its temporary upload in `SONDA_DATA` is deleted after scoring (a
-killed Sonda can leave one behind). Vox stores only the scores (per turn, with
-the turn's time span, and per recording) and the scorer. There is no per-user
-opt-out; revisit it when users can add their own private workers (#305).
+**Data flow.** Eval-run recordings from all completed jobs, private and
+organization jobs included, are sent to the Vox-managed Post-Eval workers,
+which send each recording's agent channel on to their Sonda. This follows the
+owner's decision of 2026-12-12. There is no per-user opt-out; revisit it when
+users can add their own private workers (#305). Recordings uploaded to
+**Tools > Analyze** are excluded: an analysis uploads no artifacts and is never
+queued. A recording is sent only when its result has aeval turn evidence with
+an agent channel; the stored copy stays in the job creator's artifact storage
+(their own bucket when configured, otherwise the system bucket).
+
+Core queues such a result whenever Post-Eval is set up, meaning at least one
+worker still holds a token, enabled or disabled: with every worker disabled,
+or the only one's token being replaced, the job waits in the queue and Job
+Details says no Post-Eval worker is enabled to score it. An instance that
+never created a worker, or revoked every worker, queues nothing. The eval
+agent that ran the job supplies the turn evidence, so Core does not queue a
+result with more than 200 recordings, or with a recording of more than 1,000
+agent turns (Core logs `[post-eval] Result N not queued for scoring: ...`).
+Both limits are far beyond what aeval writes (one recording per run of about
+five samples, about one turn per sample), and the eval result itself is
+stored as usual. A worker with a current lease downloads each whole recording
+through Core (`/api/vox-eval-sondad/jobs/:id/recordings/:index`; Core streams
+it from storage and the worker checks its size and SHA-256 against aeval's
+evidence), sends Sonda only the agent channel with the turns' speech spans,
+reports the scores to Core and deletes its temporary files. Sonda's batch path
+keeps nothing; its temporary upload in `SONDA_DATA` is deleted after scoring
+(a killed Sonda can leave one behind). Vox stores only the scores (per turn,
+with the turn's time span, and per recording) and the scorer.
 
 **Failures and retries.** A job interrupted by an outage after it was claimed
 is released back to the queue without spending an attempt: Sonda unreachable,
