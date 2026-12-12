@@ -1,6 +1,7 @@
 import type { Express } from "express";
 import { z } from "zod";
-import type { ManagedPostEvalWorker } from "@shared/post-eval";
+import type { ManagedPostEvalWorker, PostEvalQueue } from "@shared/post-eval";
+import { VOICE_MAX_ATTEMPTS } from "@shared/voice-naturalness";
 import { requireAdmin, requireAuth } from "./auth";
 import { generateSecureToken, hashToken, pool } from "./storage";
 
@@ -62,6 +63,37 @@ async function changeWorker(id: number, input: z.infer<typeof changeSchema>) {
   }
 }
 
+// A claim whose lease expired counts as queued while it has attempts left and
+// as failed once it has none (the next claim records that), the same reading
+// as getVoiceNaturalness.
+const EXHAUSTED = "status = 'running' AND lease_until <= now() AND attempts >= $1";
+
+async function queueSummary(): Promise<PostEvalQueue> {
+  const { rows: [summary] } = await pool.query<PostEvalQueue>(`
+    SELECT
+      count(*) FILTER (WHERE status = 'queued'
+        OR (status = 'running' AND lease_until <= now() AND attempts < $1))::int AS queued,
+      count(*) FILTER (WHERE status = 'running' AND lease_until > now())::int AS running,
+      count(*) FILTER (WHERE status = 'failed' OR (${EXHAUSTED}))::int AS failed
+    FROM eval_voice_jobs
+  `, [VOICE_MAX_ATTEMPTS]);
+  return summary;
+}
+
+/**
+ * Requeue every failed scoring job with a fresh attempt budget — the admin's
+ * way back after an outage or a fixed worker, independent of any worker.
+ */
+async function retryFailed(): Promise<number> {
+  const { rowCount } = await pool.query(`
+    UPDATE eval_voice_jobs
+    SET status = 'queued', worker_id = NULL, lease_id = NULL, lease_until = NULL,
+        attempts = 0, available_at = now(), result = NULL
+    WHERE status = 'failed' OR (${EXHAUSTED})
+  `, [VOICE_MAX_ATTEMPTS]);
+  return rowCount ?? 0;
+}
+
 export function registerPostEvalWorkerRoutes(app: Express) {
   app.get("/api/post-eval/workers", requireAuth, async (_req, res, next) => {
     try {
@@ -87,6 +119,18 @@ export function registerPostEvalWorkerRoutes(app: Express) {
         INSERT INTO post_eval_workers (name, token_hash) VALUES ($1, $2) RETURNING id, name
       `, [input.data.name, hashToken(token)]);
       res.set("Cache-Control", "private, no-store").status(201).json({ ...worker, token });
+    } catch (error) { next(error); }
+  });
+
+  app.get("/api/admin/post-eval/queue", requireAuth, requireAdmin, async (_req, res, next) => {
+    try {
+      res.set("Cache-Control", "private, no-store").json(await queueSummary());
+    } catch (error) { next(error); }
+  });
+
+  app.post("/api/admin/post-eval/queue/retry-failed", requireAuth, requireAdmin, async (_req, res, next) => {
+    try {
+      res.json({ requeued: await retryFailed() });
     } catch (error) { next(error); }
   });
 

@@ -5,13 +5,20 @@ import type { Express, Request, Response } from "express";
 import type { PoolClient } from "pg";
 import { z } from "zod";
 import { recordingAnalyses } from "@shared/recording-analysis";
-import { voiceCompletionSchema, voiceInputsSchema, VOICE_AUDIO_LIMIT, type VoiceInputs, type VoiceNaturalness } from "@shared/voice-naturalness";
+import {
+  agentSpeechSeconds, voiceCompletionSchema, voiceFailureSchema, voiceInputsSchema, voiceReleaseSchema,
+  VOICE_AUDIO_LIMIT, VOICE_MAX_ATTEMPTS, type VoiceInputs, type VoiceNaturalness,
+} from "@shared/voice-naturalness";
 import { previewArtifact } from "./artifact-preview";
 import { getArtifactObjectStream } from "./s3";
 import { hashToken, pool } from "./storage";
 
 const LEASE_SECONDS = 90;
-const MAX_ATTEMPTS = 3;
+const MAX_ATTEMPTS = VOICE_MAX_ATTEMPTS;
+/** A per-job failure waits this long before another attempt. */
+const RETRY_DELAY_SECONDS = 30;
+/** A released job (infrastructure problem) waits longer, so a worker that hit an outage doesn't take it straight back. */
+const RELEASE_DELAY_SECONDS = 60;
 
 export function voiceInputs(jobId: number, rawData: unknown, files: unknown): VoiceInputs {
   if (!Array.isArray(files)) return [];
@@ -25,6 +32,7 @@ export function voiceInputs(jobId: number, rawData: unknown, files: unknown): Vo
         id: turn.id,
         startS: Math.min(...turn.agentSpans.map((span) => span.start_s)),
         endS: Math.max(...turn.agentSpans.map((span) => span.end_s)),
+        spans: turn.agentSpans.map((span) => ({ startS: span.start_s, endS: span.end_s })),
       }];
     });
     const parsed = voiceInputsSchema.element.safeParse({
@@ -35,13 +43,46 @@ export function voiceInputs(jobId: number, rawData: unknown, files: unknown): Vo
   });
 }
 
-export async function getVoiceNaturalness(resultId: number): Promise<VoiceNaturalness | undefined> {
-  const { rows } = await pool.query<VoiceNaturalness>(
-    "SELECT status, result FROM eval_voice_jobs WHERE eval_result_id = $1", [resultId],
-  );
-  return rows[0];
+/**
+ * What an artifact upload queues for scoring: only a completed eval job (never
+ * an analysis, which uploads no artifacts) with an owner, and only for the
+ * result row that existed before the upload — a synthetic row made for a
+ * failed job carries no recording evidence.
+ */
+export function voiceQueueRequest(
+  job: { id: number; status: string; kind?: string | null; createdBy: number | null },
+  result: { id: number; rawData: unknown } | undefined,
+  files: unknown,
+): { resultId: number; inputs: VoiceInputs } | undefined {
+  if (job.status !== "completed" || job.kind === "analyze" || job.createdBy == null || !result) return undefined;
+  return { resultId: result.id, inputs: voiceInputs(job.id, result.rawData, files) };
 }
 
+export async function getVoiceNaturalness(resultId: number): Promise<VoiceNaturalness | undefined> {
+  const { rows: [row] } = await pool.query<VoiceNaturalness & { stalled: boolean }>(`
+    SELECT
+      CASE WHEN q.status = 'running' AND q.lease_until <= now()
+        THEN CASE WHEN q.attempts >= $2 THEN 'failed' ELSE 'queued' END
+        ELSE q.status END AS status,
+      q.status = 'running' AND q.lease_until <= now() AND q.attempts < $2 AS stalled,
+      CASE WHEN NOT EXISTS (SELECT 1 FROM post_eval_workers w WHERE w.enabled) THEN 'none'
+        WHEN EXISTS (SELECT 1 FROM post_eval_workers w WHERE w.enabled
+          AND w.last_seen_at > now() - interval '60 seconds') THEN 'online'
+        ELSE 'offline' END AS fleet,
+      q.result
+    FROM eval_voice_jobs q WHERE q.eval_result_id = $1
+  `, [resultId, MAX_ATTEMPTS]);
+  if (!row) return undefined;
+  const { status, stalled, fleet, result } = row;
+  return status === "queued" ? { status, stalled, fleet, result } : { status, result };
+}
+
+/**
+ * The recording score is the mean of the turn scores weighted by each turn's
+ * agent speech duration (the sum of its agent spans, not the span between its
+ * first and last word): the audio the scorer rated. The worker combines the
+ * pieces of one turn the same way, by the duration the scorer reports rating.
+ */
 export function summarizeNaturalness(inputs: VoiceInputs, submission: z.infer<typeof voiceCompletionSchema>): VoiceNaturalness["result"] {
   if (submission.scores.length !== inputs.length) return null;
   let ratedTurns = 0;
@@ -57,11 +98,11 @@ export function summarizeNaturalness(inputs: VoiceInputs, submission: z.infer<ty
       eligibleTurns++;
       if (score !== null) {
         ratedTurns++;
-        const duration = turn.endS - turn.startS;
+        const duration = agentSpeechSeconds(turn);
         scoredSeconds += duration;
         weightedScore += score * duration;
       }
-      return { ...turn, score };
+      return { id: turn.id, startS: turn.startS, endS: turn.endS, score };
     });
     recordings.push({ file: input.name, turns });
   }
@@ -121,7 +162,7 @@ async function currentClaim(client: PoolClient, workerId: number, req: Request) 
     JOIN eval_results r ON r.id = q.eval_result_id
     JOIN eval_jobs j ON j.id = r.eval_job_id
     WHERE q.eval_result_id = $1 AND q.lease_id = $2 AND q.status = 'running' AND q.lease_until > now()
-      AND q.worker_id = $3
+      AND q.worker_id = $3 AND j.kind <> 'analyze'
   `, [id.data, lease.data, workerId]);
   return rows[0];
 }
@@ -141,15 +182,23 @@ export function registerVoiceNaturalnessRoutes(app: Express) {
         await recordContact(client, workerId);
         const { rows } = await client.query<{ id: number; inputs: VoiceInputs }>(`
         WITH exhausted AS (
+          -- SKIP LOCKED: never wait behind a row an admin change or another
+          -- claim is holding; the next claim marks it.
           UPDATE eval_voice_jobs SET status = 'failed', worker_id = NULL, lease_id = NULL, lease_until = NULL
-          WHERE status = 'running' AND lease_until <= now() AND attempts >= $3
+          WHERE eval_result_id IN (
+            SELECT eval_result_id FROM eval_voice_jobs
+            WHERE status = 'running' AND lease_until <= now() AND attempts >= $3
+            FOR UPDATE SKIP LOCKED)
         ), candidate AS (
-          SELECT eval_result_id FROM eval_voice_jobs
-          WHERE attempts < $3 AND ((status = 'queued' AND available_at <= now())
-            OR (status = 'running' AND lease_until <= now()))
-            AND NOT EXISTS (SELECT 1 FROM eval_voice_jobs
-              WHERE worker_id = $4 AND status = 'running' AND lease_until > now())
-          ORDER BY available_at, eval_result_id LIMIT 1 FOR UPDATE SKIP LOCKED
+          SELECT q.eval_result_id FROM eval_voice_jobs q
+          JOIN eval_results r ON r.id = q.eval_result_id
+          JOIN eval_jobs j ON j.id = r.eval_job_id
+          WHERE q.attempts < $3 AND ((q.status = 'queued' AND q.available_at <= now())
+            OR (q.status = 'running' AND q.lease_until <= now()))
+            AND j.kind <> 'analyze'
+            AND NOT EXISTS (SELECT 1 FROM eval_voice_jobs held
+              WHERE held.worker_id = $4 AND held.status = 'running' AND held.lease_until > now())
+          ORDER BY q.available_at, q.eval_result_id LIMIT 1 FOR UPDATE OF q SKIP LOCKED
         )
         UPDATE eval_voice_jobs q SET status = 'running', worker_id = $4, lease_id = $1,
           lease_until = now() + $2 * interval '1 second', attempts = attempts + 1
@@ -196,9 +245,22 @@ export function registerVoiceNaturalnessRoutes(app: Express) {
       const index = z.coerce.number().int().nonnegative().safeParse(req.params.index);
       const recording = index.success ? claim.inputs[index.data] : undefined;
       if (!recording || claim.owner_id === null) return void res.sendStatus(404);
-      const object = await getArtifactObjectStream(claim.owner_id, recording.key, controller.signal);
+      let object: Awaited<ReturnType<typeof getArtifactObjectStream>>;
       try {
-        if (object.contentLength != null && object.contentLength !== recording.size) return void res.sendStatus(409);
+        object = await getArtifactObjectStream(claim.owner_id, recording.key, controller.signal);
+      } catch (error) {
+        // A missing object is this job's problem (counts as an attempt); any
+        // other storage failure is an outage the worker releases the job for.
+        const missing = (error as { name?: string; $metadata?: { httpStatusCode?: number } } | null)?.name === "NoSuchKey"
+          || (error as { $metadata?: { httpStatusCode?: number } } | null)?.$metadata?.httpStatusCode === 404;
+        if (!missing) console.warn(`[post-eval] Artifact storage failed for result ${claim.id}: ${(error as Error)?.name ?? "Error"}`);
+        if (!res.headersSent && !res.destroyed) res.sendStatus(missing ? 404 : 503);
+        return;
+      }
+      try {
+        // 422, not 409: the stored file differs from the recorded evidence
+        // (a per-job failure), whereas 409 always means the lease is gone.
+        if (object.contentLength != null && object.contentLength !== recording.size) return void res.sendStatus(422);
         res.set({ "Content-Type": "application/octet-stream", "Cache-Control": "private, no-store" });
         let bytes = 0;
         const limit = new Transform({
@@ -221,16 +283,32 @@ export function registerVoiceNaturalnessRoutes(app: Express) {
       const status = await withWorker(req, res, async (client, workerId) => {
         const claim = await currentClaim(client, workerId, req);
         if (!claim) return 409;
-        const failed = req.body?.failed === true;
+        const release = voiceReleaseSchema.safeParse(req.body);
+        if (release.success) {
+          // Infrastructure outage: back to the queue, and the attempt this
+          // claim took is returned.
+          const updated = await client.query(`
+            UPDATE eval_voice_jobs SET worker_id = NULL, lease_id = NULL, lease_until = NULL, status = 'queued',
+              attempts = GREATEST(attempts - 1, 0), available_at = now() + $3 * interval '1 second'
+            WHERE eval_result_id = $1 AND lease_id = $2 AND status = 'running' AND lease_until > now()
+          `, [claim.id, claim.lease, RELEASE_DELAY_SECONDS]);
+          if (updated.rowCount) console.warn(`[post-eval] Worker ${workerId} released result ${claim.id}: ${release.data.reason}`);
+          return updated.rowCount ? 204 : 409;
+        }
+        const failure = voiceFailureSchema.safeParse(req.body);
         const submission = voiceCompletionSchema.safeParse(req.body);
         const result = submission.success ? summarizeNaturalness(claim.inputs, submission.data) : null;
-        if (!failed && !result) return 400;
+        if (!failure.success && !result) return 400;
+        const failed = failure.success;
         const updated = await client.query(`
           UPDATE eval_voice_jobs SET worker_id = NULL, lease_id = NULL, lease_until = NULL,
             status = CASE WHEN NOT $3 THEN 'completed' WHEN attempts >= $4 THEN 'failed' ELSE 'queued' END,
-            available_at = now() + interval '30 seconds', result = $5::jsonb
+            available_at = now() + $6 * interval '1 second', result = $5::jsonb
           WHERE eval_result_id = $1 AND lease_id = $2 AND status = 'running' AND lease_until > now()
-        `, [claim.id, claim.lease, failed, MAX_ATTEMPTS, result && !failed ? JSON.stringify(result) : null]);
+        `, [claim.id, claim.lease, failed, MAX_ATTEMPTS, result && !failed ? JSON.stringify(result) : null, RETRY_DELAY_SECONDS]);
+        if (updated.rowCount && failed) {
+          console.warn(`[post-eval] Worker ${workerId} could not score result ${claim.id}: ${failure.data.reason ?? "unspecified"}`);
+        }
         return updated.rowCount ? 204 : 409;
       });
       if (status) res.sendStatus(status);
