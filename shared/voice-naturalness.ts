@@ -83,10 +83,10 @@ export const voiceFailureSchema = z.object({
 
 /**
  * An infrastructure problem outside the job (scorer or artifact storage
- * unreachable, a worker shutting down): the job returns to the queue without
- * consuming an attempt.
+ * unreachable, Core not taking a completion, a worker shutting down): the job
+ * returns to the queue without consuming an attempt.
  */
-export const VOICE_RELEASE_REASONS = ["scorer-unavailable", "storage-unavailable", "worker-stopping"] as const;
+export const VOICE_RELEASE_REASONS = ["scorer-unavailable", "storage-unavailable", "core-unavailable", "worker-stopping"] as const;
 export const voiceReleaseSchema = z.object({
   released: z.literal(true),
   reason: z.enum(VOICE_RELEASE_REASONS),

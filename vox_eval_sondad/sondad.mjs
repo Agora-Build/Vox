@@ -55,6 +55,8 @@ const IDLE_DELAY_MS = 5000;
 const MAX_BACKOFF_MS = 5 * 60_000;
 const RENEW_INTERVAL_MS = 25_000;
 const RENEW_RETRY_MS = 5000;
+/** A completion Core did not answer (network error or 5xx) is sent once more after this pause. */
+const COMPLETE_RETRY_MS = 2000;
 const JOB_TIMEOUT_MS = 60 * 60_000;
 
 // ---------------------------------------------------------------------------
@@ -71,7 +73,7 @@ export class JobFailure extends Error {
   }
 }
 
-/** Something outside the job: Sonda or artifact storage unreachable, or this worker stopping. */
+/** Something outside the job: Sonda, artifact storage or Core unreachable, or this worker stopping. */
 export class InfraFailure extends Error {
   /** @param {string} reason one of Core's VOICE_RELEASE_REASONS @param {string} [message] */
   constructor(reason, message) {
@@ -752,12 +754,14 @@ export async function sondaReady(sonda, signal, { probe = true, busyIsReady = fa
  * @param {{
  *   vox: URL; sonda: URL; auth: Record<string, string>; claim: any; stop: AbortSignal;
  *   sondaVersion?: string; log?: (line: string) => void;
- *   renewIntervalMs?: number; renewRetryMs?: number; batchTimeout?: (speechSeconds: number) => number;
+ *   renewIntervalMs?: number; renewRetryMs?: number; completeRetryMs?: number;
+ *   batchTimeout?: (speechSeconds: number) => number;
  * }} options
  * @returns {Promise<{ outcome: "completed" | "failed" | "released" | "lease-lost"; reason?: string }>}
  */
 export async function work({ vox, sonda, auth, claim, stop, sondaVersion, log = console.error,
-  renewIntervalMs = RENEW_INTERVAL_MS, renewRetryMs = RENEW_RETRY_MS, batchTimeout = batchTimeoutMs }) {
+  renewIntervalMs = RENEW_INTERVAL_MS, renewRetryMs = RENEW_RETRY_MS, completeRetryMs = COMPLETE_RETRY_MS,
+  batchTimeout = batchTimeoutMs }) {
   const lease = new AbortController();
   const jobTimeout = AbortSignal.timeout(JOB_TIMEOUT_MS);
   const signal = AbortSignal.any([stop, lease.signal, jobTimeout]);
@@ -780,6 +784,25 @@ export async function work({ vox, sonda, auth, claim, stop, sondaVersion, log = 
   const report = (/** @type {object} */ body) => request(vox, `${jobPath}/complete`, {
     method: "POST", headers: { ...headers, "Content-Type": "application/json" }, body: JSON.stringify(body),
   }, AbortSignal.timeout(15_000));
+  // The scores are sent once more after a network error or 5xx; when Core
+  // still does not take them, that is Core's outage, not this job's, and the
+  // job is released. A 409 on the second send can mean the first one landed.
+  const complete = async (/** @type {object} */ body) => {
+    for (let attempt = 1; ; attempt++) {
+      try {
+        return await report(body);
+      } catch (error) {
+        if (error instanceof HttpError && (error.status === 409 || error.status === 401)) {
+          throw new LeaseLost(`Completion${attempt > 1 ? " retry (the first send may have landed)" : ""}: ${error.message}`);
+        }
+        if (error instanceof HttpError && error.status === 400) throw new JobFailure("invalid-score", "Core refused the scores");
+        if (error instanceof HttpError && error.status < 500) throw error;
+        if (attempt > 1) throw new InfraFailure("core-unavailable", `Core did not take the scores: ${describeError(error)}`);
+        log(`[vox-eval-sondad] Result ${claim.id}: completion failed (${describeError(error)}); retrying once`);
+        await delay(completeRetryMs);
+      }
+    }
+  };
   let temp;
   try {
     temp = await mkdtemp(join(tmpdir(), "vox-naturalness-"));
@@ -796,11 +819,7 @@ export async function work({ vox, sonda, auth, claim, stop, sondaVersion, log = 
     signal.throwIfAborted();
     if (stats.unexpected) log(`[vox-eval-sondad] Result ${claim.id}: Sonda returned no valid score for ${stats.unexpected} turn part(s); they count as unrated`);
     if (devices.has("cpu")) log(`[vox-eval-sondad] Result ${claim.id}: Sonda ran UTMOS on the CPU, not CUDA`);
-    await report({ scorer: scorerFor(devices, sondaVersion), scores }).catch((error) => {
-      if (error instanceof HttpError && (error.status === 409 || error.status === 401)) throw new LeaseLost(`Completion: ${error.message}`);
-      if (error instanceof HttpError && error.status === 400) throw new JobFailure("invalid-score", "Core refused the scores");
-      throw error;
-    });
+    await complete({ scorer: scorerFor(devices, sondaVersion), scores });
     return { outcome: "completed" };
   } catch (error) {
     if (leaseLost || error instanceof LeaseLost) {
