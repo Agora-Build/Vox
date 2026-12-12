@@ -3724,9 +3724,15 @@ export class DatabaseStorage {
         .set({ artifactUrl, artifactFiles, artifactStatus: 'uploaded' })
         .where(eq(evalResults.evalJobId, evalJobId));
       if (voice?.inputs.length) {
-        const [enabledWorker] = await tx.select({ id: postEvalWorkers.id }).from(postEvalWorkers)
-          .where(eq(postEvalWorkers.enabled, true)).limit(1);
-        if (enabledWorker) {
+        // Queue whenever this instance has set up Post-Eval: any worker that
+        // still holds a token, enabled or not. A moment with no enabled
+        // worker (a disable, a token being replaced) must not drop results
+        // for good; the job page says no worker is enabled while one waits.
+        // An instance that never deployed Post-Eval, or revoked every
+        // worker, queues nothing.
+        const [setUp] = await tx.select({ id: postEvalWorkers.id }).from(postEvalWorkers)
+          .where(isNotNull(postEvalWorkers.tokenHash)).limit(1);
+        if (setUp) {
           await tx.insert(evalVoiceJobs).values({ evalResultId: voice.resultId, inputs: voice.inputs }).onConflictDoNothing();
         }
       }

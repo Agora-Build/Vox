@@ -27,6 +27,13 @@ to come back. Disabling the last worker pauses new submissions to the queue.
 Existing queued jobs stay available for an enabled worker. Phase 1 publishes
 its results independently.
 
+Update (PR #307 review): pausing submissions dropped every result uploaded
+while no worker was enabled, for good, so a short gap (a disable, a token
+being replaced) lost scores. Core now queues whenever Post-Eval is set up: at
+least one worker still holds a token, enabled or disabled. Those jobs wait,
+and Job Details says no worker is enabled to score them. An instance that
+never created a worker, or revoked every worker, still queues nothing.
+
 The signed-in fleet view exposes only the name and availability of each enabled
 worker. Admins also see last contact and credential state. Worker credentials
 are scoped to the post-eval API. The API binds each renewable lease to the

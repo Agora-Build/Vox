@@ -10,7 +10,7 @@ import { createServer } from "node:http";
 import request from "supertest";
 import { pool, storage, hashToken } from "../server/storage";
 import { registerRoutes } from "../server/routes";
-import { voiceQueueRequest } from "../server/voice-naturalness";
+import { getVoiceNaturalness, voiceQueueRequest } from "../server/voice-naturalness";
 
 /**
  * The artifact upload route (server/routes.ts) is where Core decides what the
@@ -73,10 +73,26 @@ d("artifact upload queues agent voice naturalness scoring", () => {
   });
   afterAll(async () => { await pool.end(); });
 
-  it("queues nothing while no Post-Eval worker is enabled", async () => {
+  it("queues nothing on an instance that never set up Post-Eval, or revoked every worker", async () => {
+    const never = await job();
+    await upload(never.jobId).expect(200);
+    expect(await queued(never.resultId)).toBeUndefined();
+    // A revoked worker has no token and is disabled: that is no setup either.
+    await pool.query("INSERT INTO post_eval_workers (name, token_hash, enabled) VALUES ('revoked route worker', NULL, false)");
+    const revoked = await job();
+    await upload(revoked.jobId).expect(200);
+    expect(await queued(revoked.resultId)).toBeUndefined();
+  });
+
+  it("keeps queueing while no worker is enabled, as long as one still holds a token", async () => {
+    // Every worker disabled (or the only one's token being replaced): the result
+    // waits in the queue instead of being dropped, and its job page says why.
+    await pool.query("INSERT INTO post_eval_workers (name, token_hash, enabled) VALUES ('disabled route worker', $1, false)",
+      [hashToken("pe_route_disabled")]);
     const { jobId, resultId } = await job();
     await upload(jobId).expect(200);
-    expect(await queued(resultId)).toBeUndefined();
+    expect((await queued(resultId))?.status).toBe("queued");
+    expect(await getVoiceNaturalness(resultId!)).toMatchObject({ status: "queued", fleet: "none" });
   });
 
   it("queues a completed job's recording turns once an enabled worker exists, once", async () => {
