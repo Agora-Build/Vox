@@ -209,7 +209,10 @@ function sondaError(error) {
 }
 
 /**
- * Classify a failed recording download from Core.
+ * Classify a failed recording download from Core: 409/401 mean the lease is
+ * gone; 404 (missing), 403 (the owner's own storage refused) and 422 (changed)
+ * are this job's; 5xx (Core's storage unavailable), 408, 429 and network
+ * errors are an outage.
  * @param {unknown} error
  */
 function downloadError(error) {
@@ -217,6 +220,7 @@ function downloadError(error) {
   if (error instanceof HttpError) {
     if (error.status === 409 || error.status === 401) return new LeaseLost(`Recording download: ${error.message}`);
     if (error.status === 404) return new JobFailure("recording-unavailable", "Recording not found in artifact storage");
+    if (error.status === 403) return new JobFailure("recording-unavailable", "The job owner's artifact storage refused the download");
     if (error.status === 422) return new JobFailure("recording-mismatch", "Stored recording differs from aeval evidence");
     if (error.status < 500 && error.status !== 408 && error.status !== 429) {
       return new JobFailure("recording-unavailable", `Recording download refused: ${error.message}`);

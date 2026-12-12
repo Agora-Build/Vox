@@ -11,11 +11,20 @@ await vi.hoisted(async () => {
   }
 });
 
-const storageObject = vi.hoisted(() => ({ mode: "ok" as "ok" | "missing" | "down" | "resized" }));
-vi.mock("../server/s3", () => ({
+const storageObject = vi.hoisted(() => ({ mode: "ok" as "ok" | "missing" | "down" | "resized" | "guarded" | "system-denied" }));
+vi.mock("../server/s3", async (original) => ({
+  // The real artifactStorageFailure classifies what this stub throws.
+  ...await original<typeof import("../server/s3")>(),
   getArtifactObjectStream: async () => {
     if (storageObject.mode === "missing") throw Object.assign(new Error("The specified key does not exist."), { name: "NoSuchKey" });
     if (storageObject.mode === "down") throw Object.assign(new Error("connect ECONNREFUSED"), { name: "TimeoutError" });
+    if (storageObject.mode === "guarded") {
+      const { StorageEndpointError } = await import("../server/storage-endpoint");
+      throw new StorageEndpointError("Analyze needs storage at a public HTTPS address.");
+    }
+    if (storageObject.mode === "system-denied") {
+      throw Object.assign(new Error("Access Denied"), { name: "AccessDenied", $metadata: { httpStatusCode: 403 } });
+    }
     return { body: Readable.from([Buffer.from("wav")]), contentLength: storageObject.mode === "resized" ? 4 : 3, close: () => {} };
   },
 }));
@@ -385,6 +394,10 @@ describe.skipIf(!process.env.DATABASE_URL)("voice naturalness queue", () => {
       expect((await get(0)).status).toBe(404);
       storageObject.mode = "down";
       expect((await get(0)).status).toBe(503); // storage outage: the worker releases the job
+      storageObject.mode = "guarded";
+      expect((await get(0)).status).toBe(403); // the owner's endpoint refused by the SSRF guard: a per-job failure
+      storageObject.mode = "system-denied";
+      expect((await get(0)).status).toBe(503); // system storage refusing Core: an outage for every job
     } finally {
       storageObject.mode = "ok";
     }

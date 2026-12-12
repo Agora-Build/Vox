@@ -1,5 +1,5 @@
 import { describe, it, expect, afterEach } from "vitest";
-import { isBlockedAddress, checkStorageEndpoint, guardedLookup } from "../server/storage-endpoint";
+import { isBlockedAddress, checkStorageEndpoint, guardedLookup, StorageEndpointError } from "../server/storage-endpoint";
 
 // Core connects to a user's own storage endpoint for Tools → Analyze. The user
 // types that endpoint, so Core must never be steered into its own network:
@@ -46,5 +46,7 @@ describe("guardedLookup", () => {
 
   it("refuses a name that resolves into the private network, on the connection itself", async () => {
     await expect(lookup("localhost")).rejects.toThrow(/not allowed/);
+    // The same error class as the URL check, so a caller can tell the guard's refusal from a network failure.
+    await expect(lookup("localhost")).rejects.toBeInstanceOf(StorageEndpointError);
   });
 });
