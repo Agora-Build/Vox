@@ -318,7 +318,8 @@ describe("Core and Sonda over HTTP", () => {
   };
   const batchCalls = () => sonda.calls.filter((call) => call.method === "POST" && call.path === BATCH_PATH);
   /** Answer each batch from `answer`, given the request's manifest and its number (0-based). */
-  const serveBatches = (answer: (manifest: any, index: number) => { status?: number; body: string }) => {
+  type Manifest = { agent_channel: number; turns: Array<{ turn_id: number; speech_spans: unknown[] }> };
+  const serveBatches = (answer: (manifest: Manifest, index: number) => { status?: number; body: string }) => {
     let index = 0;
     sonda.routes.set(`POST ${BATCH_PATH}`, async (req, res, _body, raw) => {
       const form = await new Response(raw, { headers: { "content-type": String(req.headers["content-type"]) } }).formData();
@@ -412,7 +413,7 @@ describe("Core and Sonda over HTTP", () => {
   it("splits a recording longer than 300 s into chunks, re-bases spans and weights a split turn by its speech", async () => {
     // t0 at 5-15 s; t1 spans 20-30 s and 310-325 s, longer than one request may be, so it must be split.
     serveBatches((manifest, index) => ({
-      body: sondaReport(Object.fromEntries(manifest.turns.map((turn: { turn_id: number }) =>
+      body: sondaReport(Object.fromEntries(manifest.turns.map((turn) =>
         [turn.turn_id, okTurn(turn.turn_id === 0 ? 70 : index === 1 ? 80 : 50)]))),
     }));
     expect(await runBatch(stereoWav(330), [[[5, 15]], [[20, 30], [310, 325]]])).toEqual({ outcome: "completed" });
