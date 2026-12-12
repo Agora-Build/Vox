@@ -42,6 +42,15 @@ const PLANNED_WINDOWS = 500;
 const BATCH_TIMEOUT_FLOOR_MS = 60_000;
 const BATCH_TIMEOUT_PER_SPEECH_SECOND_MS = 1000;
 const BATCH_TIMEOUT_CEILING_MS = 6 * 60_000;
+/**
+ * The demuxers FFmpeg may use on a downloaded recording: those behind the
+ * audio extensions Core queues for scoring (server/artifact-preview.ts
+ * previewArtifact: wav, flac, mp3, ogg, mp4/m4a, webm, aac). FFmpeg picks a
+ * demuxer by probing the content, not the name, so without this list a
+ * recording would be read as any container FFmpeg knows, including
+ * playlists (concat, HLS) that open other files.
+ */
+export const FFMPEG_DEMUXERS = "wav,flac,mp3,ogg,mov,mp4,m4a,3gp,3g2,mj2,matroska,webm,aac";
 const IDLE_DELAY_MS = 5000;
 const MAX_BACKOFF_MS = 5 * 60_000;
 const RENEW_INTERVAL_MS = 25_000;
@@ -642,12 +651,17 @@ async function scoreRecording({ sonda, source, temp, signal, recording, devices,
   const pcm = join(temp, "agent.pcm");
   try {
     await run("ffmpeg", [
-      "-nostdin", "-v", "error", "-y", "-protocol_whitelist", "file,pipe", "-i", source, "-map", "0:a:0",
+      "-nostdin", "-v", "error", "-y", "-format_whitelist", FFMPEG_DEMUXERS, "-protocol_whitelist", "file,pipe",
+      "-i", source, "-map", "0:a:0",
       "-af", `pan=mono|c0=c${recording.agentChannel}`, "-ar", String(SPEECH_RATE), "-f", "s16le", "-c:a", "pcm_s16le", pcm,
     ], { env: { PATH: process.env.PATH }, signal, timeout: 5 * 60_000 });
   } catch (error) {
     if (signal.aborted) throw error;
-    throw new JobFailure("audio-unreadable", `FFmpeg could not extract the agent channel: ${describeError(error)}`);
+    // FFmpeg's first error line names the cause (for example a container not
+    // on the demuxer list); the error's own message is mostly the command line.
+    const stderr = String(/** @type {{ stderr?: unknown } | null} */ (error)?.stderr ?? "").split("\n").find((line) => line.trim());
+    throw new JobFailure("audio-unreadable", `FFmpeg could not extract the agent channel: ${
+      stderr ? describeError({ name: "FFmpeg", message: stderr }) : describeError(error)}`);
   }
   const totalFrames = Math.floor((await stat(pcm)).size / 2);
   if (!totalFrames) throw new JobFailure("audio-unreadable", "The recording has no audio on the agent channel");
