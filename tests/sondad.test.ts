@@ -634,6 +634,43 @@ describe("Core and Sonda over HTTP", () => {
   });
 });
 
+/**
+ * Sonda's acoustic windows, re-implemented here so the planner is checked
+ * against Sonda's rule rather than the worker's own windowCount. From
+ * Agora-Build/Sonda 960c0c3:
+ * - src/turns.rs:245-258 `acoustic_windows`: a merged span whose length
+ *   (rounded to 6 places, src/audio.rs:214 `round`) is at most 15 s is one
+ *   window; a longer one is ceil(length / 8) windows of 8 s, strided evenly
+ *   from its start to its end.
+ * - src/acoustic_batch.rs:80-101 `into_windows`: each turn's spans are sorted
+ *   and merged where one starts at or before the previous one's end; a window
+ *   whose start and end round to the same 16 kHz sample is dropped; a batch
+ *   may hold at most 512 windows.
+ */
+const sondaRound = (x: number, places: number) => Math.round(x * 10 ** places) / 10 ** places; // half away from zero, as Rust's for x >= 0
+function sondaAcousticWindows(start: number, end: number): Array<[number, number]> {
+  const duration = sondaRound(end - start, 6);
+  if (duration <= 15) return [[start, end]];
+  const count = Math.ceil(duration / 8);
+  const stride = (end - start - 8) / (count - 1);
+  return Array.from({ length: count }, (_, i): [number, number] => [start + i * stride, Math.min(start + i * stride + 8, end)]);
+}
+function sondaWindowCount(turns: Array<{ spans: Array<{ start_s: number; end_s: number }> }>) {
+  let count = 0;
+  for (const item of turns) {
+    const merged: Array<[number, number]> = [];
+    for (const span of [...item.spans].sort((a, b) => a.start_s - b.start_s)) {
+      const last = merged[merged.length - 1];
+      if (last && span.start_s <= last[1]) last[1] = Math.max(last[1], span.end_s);
+      else merged.push([span.start_s, span.end_s]);
+    }
+    for (const [start, end] of merged) {
+      for (const [from, to] of sondaAcousticWindows(start, end)) if (Math.round(from * 16_000) !== Math.round(to * 16_000)) count++;
+    }
+  }
+  return count;
+}
+
 describe("batch planning and scoring rules", () => {
   const frames = (seconds: number) => Math.round(seconds * SPEECH_RATE);
   const turn = (...spans: Array<[number, number]>) => ({ spans: spans.map(([startS, endS]) => ({ startS, endS })) });
@@ -646,18 +683,27 @@ describe("batch planning and scoring rules", () => {
     const ids = batch.turns.map((item) => item.index);
     expect(new Set(ids).size).toBe(ids.length);
     expect(ids).toEqual([...ids].sort((a, b) => a - b));
-    let windows = 0;
     for (const item of batch.turns) {
       expect(item.spans.length).toBeGreaterThan(0);
       for (const span of item.spans) {
         expect(span.start_s).toBeGreaterThanOrEqual(0);
         expect(span.start_s).toBeLessThan(span.end_s);
         expect(span.end_s).toBeLessThanOrEqual(length / SPEECH_RATE);
-        windows += windowCount(span.start_s, span.end_s);
       }
     }
-    expect(windows).toBeLessThanOrEqual(512);
+    expect(sondaWindowCount(batch.turns)).toBeLessThanOrEqual(512);
   };
+
+  it("never counts fewer windows than Sonda makes of a span", () => {
+    for (const length of [0.5, 8, 14.9999999, 15, 15.0000004, 15.000001, 16, 16.0000001, 23.99, 24, 24.0000001, 40.5, 299.99, 300]) {
+      for (const start of [0, 3.3, 101.123457]) {
+        expect(windowCount(start, start + length), `${start}+${length}`)
+          .toBeGreaterThanOrEqual(sondaWindowCount([{ spans: [{ start_s: start, end_s: start + length }] }]));
+      }
+    }
+    expect(sondaWindowCount([{ spans: [{ start_s: 0, end_s: 16 }] }])).toBe(2);
+    expect(sondaWindowCount([{ spans: [{ start_s: 0, end_s: 15 }] }])).toBe(1);
+  });
 
   it("sends a recording within Sonda's limits whole, with the spans as they are", () => {
     expect(planBatches([turn([1, 2]), turn([3, 4])], frames(300))).toEqual([{
