@@ -269,6 +269,9 @@ describe.skipIf(!process.env.DATABASE_URL)("voice naturalness queue", () => {
   const row = async (id: number) => (await pool.query(
     "SELECT status, attempts, worker_id, lease_id, available_at > now() + interval '45 seconds' AS backed_off FROM eval_voice_jobs WHERE eval_result_id = $1",
     [id])).rows[0];
+  // Whether the row is held back at all: only a job waiting to be retried should be.
+  const heldBack = async (id: number) => (await pool.query(
+    "SELECT available_at > now() AS held FROM eval_voice_jobs WHERE eval_result_id = $1", [id])).rows[0].held as boolean;
 
   it("weights turns by their agent speech, not the gap between their first and last word", () => {
     const turn = (id: string, spans: Array<[number, number]>) => ({
@@ -340,6 +343,7 @@ describe.skipIf(!process.env.DATABASE_URL)("voice naturalness queue", () => {
       await releaseAs("core-unavailable");
       expect(await releases(id)).toEqual({ releases: VOICE_MAX_RELEASES, last_release_reason: "core-unavailable", recent: true });
       expect(await row(id)).toMatchObject({ status: "failed", attempts: 0, worker_id: null, lease_id: null });
+      expect(await heldBack(id)).toBe(false); // failed, not waiting: no backoff to show
       expect(await getVoiceNaturalness(id)).toEqual({ status: "failed", failureReason: "released-too-often", result: null });
       expect(warn.mock.calls.flat().join("\n")).toContain(`Result ${id} failed: released-too-often (${VOICE_MAX_RELEASES} releases)`);
       await pool.query("UPDATE eval_voice_jobs SET available_at = now() WHERE eval_result_id = $1", [id]);
@@ -389,6 +393,7 @@ describe.skipIf(!process.env.DATABASE_URL)("voice naturalness queue", () => {
     expect((await report(await next(), worker.auth, { released: true, reason: "scorer-unavailable" })).status).toBe(204);
     expect(await delay(id)).toBe(480); // the 4th release, still doubling
     expect((await report(await next(), worker.auth, { scorer, scores: [[7]] })).status).toBe(204);
+    expect(await heldBack(id)).toBe(false); // completed: nothing to retry
     expect(await releases(id)).toEqual({ releases: 0, last_release_reason: null, recent: null });
     expect(await getVoiceNaturalness(id)).toMatchObject({ status: "completed", result: { score: 7 } });
   });
@@ -486,6 +491,8 @@ describe.skipIf(!process.env.DATABASE_URL)("voice naturalness queue", () => {
       expect((await report(claim, worker.auth, { failed: true, reason: "nonsense" })).status).toBe(400);
       expect((await report(claim, worker.auth, { failed: true, reason: "recording-mismatch" })).status).toBe(204);
       expect(await row(id)).toMatchObject({ status: attempt < 3 ? "queued" : "failed", attempts: attempt });
+      // A retry waits; the failed job has nothing to wait for.
+      expect(await heldBack(id), `attempt ${attempt}`).toBe(attempt < 3);
     }
     await pool.query("UPDATE eval_voice_jobs SET available_at = now() WHERE eval_result_id = $1", [id]);
     expect(await claimAs(worker.auth)).toBeUndefined();
