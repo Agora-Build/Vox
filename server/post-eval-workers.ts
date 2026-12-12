@@ -70,14 +70,15 @@ export function registerPostEvalWorkerRoutes(app: Express) {
     } catch (error) { next(error); }
   });
 
-  const base = "/api/admin/post-eval/workers";
-  app.get(base, requireAuth, requireAdmin, async (_req, res, next) => {
+  // Literal paths, not a shared prefix variable: tests/admin-routes.test.ts and
+  // tests/sensitive-paths.test.ts scan this module like server/routes.ts.
+  app.get("/api/admin/post-eval/workers", requireAuth, requireAdmin, async (_req, res, next) => {
     try {
       res.set("Cache-Control", "private, no-store").json(await listWorkers(false));
     } catch (error) { next(error); }
   });
 
-  app.post(base, requireAuth, requireAdmin, async (req, res, next) => {
+  app.post("/api/admin/post-eval/workers", requireAuth, requireAdmin, async (req, res, next) => {
     try {
       const input = nameSchema.safeParse(req.body);
       if (!input.success) return void res.status(400).json({ error: "Enter a worker name from 1 to 80 characters." });
@@ -89,7 +90,7 @@ export function registerPostEvalWorkerRoutes(app: Express) {
     } catch (error) { next(error); }
   });
 
-  app.patch(`${base}/:id`, requireAuth, requireAdmin, async (req, res, next) => {
+  app.patch("/api/admin/post-eval/workers/:id", requireAuth, requireAdmin, async (req, res, next) => {
     try {
       const id = z.coerce.number().int().positive().max(2_147_483_647).safeParse(req.params.id);
       const input = changeSchema.safeParse(req.body);
@@ -102,7 +103,7 @@ export function registerPostEvalWorkerRoutes(app: Express) {
         });
       }
       res.set("Cache-Control", "private, no-store");
-      if (worker.token) res.json(worker);
+      if (worker.token) res.json({ id: worker.id, name: worker.name, token: worker.token });
       else res.sendStatus(204);
     } catch (error) { next(error); }
   });
