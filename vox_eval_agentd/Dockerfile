@@ -195,6 +195,7 @@ COPY shared/browser-assistance-timeout.ts /shared/browser-assistance-timeout.ts
 COPY shared/mint-timeout.ts /shared/mint-timeout.ts
 COPY vox_eval_agentd/session-inject.ts /app/
 COPY vox_eval_agentd/chunking.ts /app/
+COPY vox_eval_agentd/recording-analysis.ts /app/
 COPY vox_eval_agentd/aeval-output.ts /app/
 COPY vox_eval_agentd/dialf-client.ts /app/
 COPY vox_eval_agentd/phone-eval.ts /app/
@@ -219,6 +220,7 @@ COPY shared/wav.ts /shared/wav.ts
 COPY shared/tags.ts /shared/tags.ts
 COPY shared/network-event-protocol.ts /shared/network-event-protocol.ts
 COPY shared/host-resources.ts /shared/host-resources.ts
+COPY shared/recording-analysis.ts /shared/recording-analysis.ts
 
 # Install daemon dependencies (esbuild for TS compilation)
 RUN npm install
