@@ -367,8 +367,8 @@ flowchart TD
     Core --> Details["Job Details shows Phase 1 findings"]
     Core --> Queue["Core queues naturalness when artifacts are ready"]
     Queue --> Worker["Phase 2b · vox-eval-sondad claims and renews a lease"]
-    Worker --> Clip["Extract agent audio from aeval's turn spans"]
-    Clip --> Sonda["Sonda scores the clips with UTMOS"]
+    Worker --> Clip["Extract the agent channel and plan batches from aeval's turn spans"]
+    Clip --> Sonda["Sonda's batch endpoint scores the spans with UTMOS"]
     Sonda --> WorkerResult["vox-eval-sondad submits scores to Core"]
     WorkerResult --> Details
 ```
@@ -394,31 +394,55 @@ compare runs that used the same preset.
 
 ### Deploy the naturalness scorer
 
+The scorer has two parts on one GPU host: Sonda, which runs UTMOS, and the
+`vox-eval-sondad` worker, which takes jobs from Core and calls Sonda's batch
+endpoint. `vox-manager.sh` deploys only the worker; run Sonda yourself.
+
 1. Deploy Core with schema 75, recording artifact storage, and an aeval v0.5.6
    daemon. As an admin, open **Console > Post-Eval**, create a named worker,
    and keep the one-time token for that host. Issue a separate token for each
    deployment. Core replicas share the workers and token hashes in PostgreSQL.
-2. Install Sonda's CUDA build and model bundle on the GPU host. Use a driver
-   and build that support that host's GPU. Install Vox's `vox_naturalness`
-   profile into the Sonda checkout's `profiles/` directory or the directory
-   configured by `SONDA_PROFILES_DIR`. [Sonda install instructions](https://github.com/Agora-Build/Sonda#install)
-3. On a Linux host running Sonda directly, start Sonda from its checkout.
-   Replace `/path/to/Vox` with the Vox checkout that contains the profile.
+2. Prepare the GPU host. Sonda's CUDA image needs an NVIDIA driver that
+   supports CUDA 12.8 (R570 or newer) and the NVIDIA Container Toolkit. The
+   image is built for compute capability 8.6 (RTX 3090); other GPUs, such as
+   the RTX 5090, are unverified. GPU 0 needs at least 5 GiB free and no compute
+   process other than Sonda's, or UTMOS silently runs on the CPU.
+3. Obtain the model bundle. The batch endpoint needs only `utmos.pt`, a
+   TorchScript export of UTMOS22 Strong. Sonda's repository does not ship it or
+   say where to get it ([Sonda install notes](https://github.com/Agora-Build/Sonda#install)):
+   obtain it separately, confirm its licence, and record its SHA-256.
+4. Run Sonda (`ghcr.io/agora-build/sonda`, `latest-cuda` pinned by digest or a
+   `sha-<commit>-cuda` tag) with `--gpus all --pid=host`. Without the host PID
+   namespace Sonda cannot match its own process in `nvidia-smi` and falls back
+   to the CPU without an error. **Sonda's API has no authentication or TLS:**
+   publish it on loopback only, or put it on a private Docker network shared
+   with the worker. Never start Sonda with `--network host` unless
+   `SONDA_BIND=127.0.0.1:8765`, because the image binds `0.0.0.0`. Give each
+   worker its own Sonda: Sonda runs one batch at a time and answers a second
+   with 503.
 
 ```bash
-install -Dm644 /path/to/Vox/vox_eval_sondad/profiles/vox_naturalness/profile.toml \
-  "${SONDA_PROFILES_DIR:-profiles}/vox_naturalness/profile.toml"
-SONDA_CUDA=1 ./scripts/local-dev-run.sh --judge-url=
+docker run -d --name sonda --restart unless-stopped --gpus all --pid=host \
+  -p 127.0.0.1:8765:8765 \
+  --mount type=bind,source=/srv/sonda-models,target=/models,readonly \
+  --mount type=volume,source=sonda-data,target=/data \
+  ghcr.io/agora-build/sonda@sha256:<digest>
 ```
 
+For a private network instead, create one (`docker network create sonda-net`),
+start Sonda with `--network sonda-net` and no `-p`, and set
+`VOX_SONDAD_NETWORK=sonda-net` and `SONDA_URL=http://sonda:8765` below.
+
 Create `vox-eval-sondad.env` next to the manager, substitute the worker token, and
-set the file mode to `0600`.
+set the file mode to `0600`. `SONDA_VERSION` is optional: set it to the Sonda
+image you run and the worker stores it with every score.
 
 ```dotenv
 VOX_SERVER=https://vox.agora.build
 SONDA_URL=http://127.0.0.1:8765
 VOX_SONDAD_TOKEN=replace-with-the-token-from-console-post-eval
 VOX_SONDAD_NETWORK=host
+SONDA_VERSION=ghcr.io/agora-build/sonda@sha256:replace-with-the-digest-you-run
 ```
 
 ```bash
@@ -434,12 +458,12 @@ organization owner must set the `vox-eval-sondad` package's visibility to
 public (GitHub > Agora-Build > Packages > vox-eval-sondad > Package settings),
 like the other Vox images. Until then, sign in on the worker host with
 `docker login ghcr.io`.
-The manager verifies Core authorization and the
-Sonda profile before cutover, and restores the previous worker on startup
-failure. Set `VOX_SONDAD_VERSION` to pin a tag or digest. If Sonda runs in
-Docker, set `VOX_SONDAD_NETWORK` to its private Docker network and set
-`SONDA_URL` to its service address, such as `http://sonda:8765`.
-The worker connects outbound and publishes no port. Sonda runs the GPU models.
+Before cutover the manager runs the worker's `--check`: Core authorization,
+Sonda's `/health`, the batch route in Sonda's OpenAPI document, and a
+one-second probe batch, which loads `utmos.pt` (a busy batch slot also
+passes). It restores the previous worker on startup failure. Set
+`VOX_SONDAD_VERSION` to pin a tag or digest. The worker connects outbound and
+publishes no port.
 
 `SONDA_URL` carries agent speech, so plain `http://` is accepted only when
 Sonda's address is loopback or private: `127.0.0.0/8`, `::1`, RFC 1918
@@ -449,42 +473,114 @@ must resolve only to such addresses. Any other Sonda needs `https://`. The
 worker refuses to start otherwise and names the address it rejected.
 `VOX_SERVER` needs `https://` outside loopback.
 
+**How a job is scored.** The worker uses Sonda's batch endpoint,
+`POST /v1/acoustics/utmos/batch`, which answers synchronously:
+
+- It extracts the recording's agent channel as 16 kHz mono and uploads only
+  that, with `agent_channel: 0`, so the user's voice never leaves the worker.
+- The manifest lists each turn by its index in the job (Sonda's turn IDs are
+  limited to 128 bytes; indexes always fit) with aeval's agent speech spans for
+  that turn. Spans are clamped to the recording, touching or overlapping spans
+  are merged (as Sonda merges them), and empty spans are dropped. A turn with
+  no span left is not sent and scores null.
+- Sonda accepts at most 300 s of audio and 512 acoustic windows per request.
+  A longer recording is cut into chunks within both limits, at a turn boundary
+  when one fits, else between two spans of a turn, else through a span. A
+  turn split across chunks has its spans re-based to each chunk's start, and
+  its chunk scores are combined, weighted by the seconds of speech sent in each.
+- Results are read by turn ID, never by position (Sonda returns them in
+  lexicographic key order). Sonda's `naturalness_score` (0–100) becomes 0–10.
+  A turn with no speech, a turn missing from the answer, or a score that is
+  not a number from 0 to 100 is null, never a default.
+- Core's recording score is the mean of the rated turns weighted by each
+  turn's agent speech (its merged spans), not by the time from first to last
+  word.
+- Each result stores the scorer: `sonda-utmos-batch-v1`, Sonda's response
+  schema (`1.0`) and model (`UTMOS22 Strong`), the device Sonda reported
+  (`cuda`, `cpu`, or `mixed` when chunks differed), and `SONDA_VERSION` when
+  set. Job Details shows it beneath the score. Scores from another scorer ID
+  are not comparable. A worker that sees another schema or model treats Sonda
+  as unavailable rather than storing them.
+- The request timeout is 60 s plus 1 s per second of speech sent, at most
+  6 minutes. The floor covers decoding, Sonda's GPU check and loading
+  `utmos.pt`; the per-second allowance covers UTMOS on the CPU. Sonda finishes
+  a batch even after the worker gives up, so its slot stays busy until then.
+
+**Readiness.** Before every claim the worker reads Sonda's `/health`. At
+startup, and again after Sonda failed, it also checks the batch route and
+scores the probe batch, because `/health` stays green when `utmos.pt` cannot
+load. A failed check claims nothing; the worker backs off (up to five minutes)
+and logs once until Sonda answers again. The worker logs a warning when Sonda
+runs UTMOS on the CPU.
+
 **Data flow.** Recordings stay in the job creator's artifact storage (their own
-bucket when configured, otherwise the system bucket). A Vox-managed worker
-with a current lease downloads each recording through Core
+bucket when configured, otherwise the system bucket). Following the owner's
+decision of 2026-12-12, recordings from all completed eval jobs (never an
+analysis), private and organization jobs included, go to the Vox-managed
+Post-Eval workers and on to their Sonda, while at least one worker is enabled
+and the result has aeval turn evidence with an agent channel. A worker with a
+current lease downloads each recording through Core
 (`/api/vox-eval-sondad/jobs/:id/recordings/:index`; Core streams it from
 storage and the worker checks its size and SHA-256 against aeval's evidence),
-cuts the agent channel's speech for each turn and sends that audio to its
-Sonda over `SONDA_URL`. Sonda returns scores; the worker reports them to Core
-and deletes its temporary files. Vox stores only the scores (per turn, with the
-turn's time span, and per recording). Workers are Vox-managed: while at least
-one worker is enabled, every completed eval job (never an analysis) whose
-uploaded recording has aeval turn evidence with an agent channel is queued
-for the fleet. There is no per-user opt-out yet.
+sends Sonda only the agent channel with the turns' speech spans, reports the
+scores to Core and deletes its temporary files. Sonda's batch path keeps
+nothing; its temporary upload in `SONDA_DATA` is deleted after scoring (a
+killed Sonda can leave one behind). Vox stores only the scores (per turn, with
+the turn's time span, and per recording) and the scorer. There is no per-user
+opt-out; revisit it when users can add their own private workers (#305).
 
-**Failures and retries.** The worker checks Sonda before claiming, so a Sonda
-outage leaves the queue untouched; the worker backs off (up to five minutes)
-and logs once until Sonda answers again. A job interrupted by an outage after
-it was claimed (Sonda unreachable, overloaded or timing out, artifact storage
-unavailable, or the worker shutting down) is released back to the queue
-without spending an attempt. Failures caused by the job itself (a missing or
-changed recording, invalid input, a rejected clip, an unexpected Sonda profile
-or score) count toward its three attempts, as does a lease that expires
-because a worker stopped responding; a lease renewal is retried once before
-the worker gives up a job. Admins see the queue on **Console > Post-Eval** and
-can **Retry failed** to requeue every failed job with a fresh attempt budget,
-independent of any worker. Core logs each release and failure reason
-(`[post-eval] ...`); the worker logs causes by error name and message.
+**Failures and retries.** A job interrupted by an outage after it was claimed
+is released back to the queue without spending an attempt: Sonda unreachable,
+busy (503), failing (other 5xx), timing out, without the batch route (404) or
+answering with another schema or model; artifact storage unavailable; or the
+worker shutting down. Failures caused by the job itself count toward its three
+attempts: a missing or changed recording, invalid input, audio FFmpeg cannot
+read, or Sonda refusing the batch's input (422 or 400; the worker logs Sonda's
+reason). So does a lease that expires because a worker stopped responding; a
+lease renewal is retried once before the worker gives up a job. Admins see the
+queue on **Console > Post-Eval** and can **Retry failed** to requeue every
+failed job with a fresh attempt budget, independent of any worker. Core logs
+each release and failure reason (`[post-eval] ...`); the worker logs causes by
+error name and message.
 
 Every signed-in user can see the enabled fleet. Admins can disable a worker,
 revoke its token, or issue a replacement from the worker's action menu.
 Update that deployment's env file and run the manager again after rotation.
 Core releases its active job so another worker can claim it.
 
-Run an EvalFlow with an agent reply and wait for artifact upload. In Job
-Details, check **Agent Voice Naturalness** for the score out of 10, rated-turn
-coverage, and per-turn results. Check Sonda's runtime logs or the GPU monitor
-to confirm the model used CUDA on the target host.
+#### Verify on the GPU host
+
+1. **Sonda and its image.** `curl -fsS http://127.0.0.1:8765/health` returns
+   `{"status":"ok","service":"sonda"}`, and
+   `curl -fsS http://127.0.0.1:8765/openapi.json | jq -r '.paths["/v1/acoustics/utmos/batch"].post.operationId'`
+   prints `score_utmos_batch`. Sonda's log shows `Sonda listening`.
+2. **A batch as the worker sends it.** Extract a recording's agent channel
+   (here the right channel) and score two turns, one without speech:
+
+   ```bash
+   ffmpeg -nostdin -v error -i call.wav -af 'pan=mono|c0=c1' -ar 16000 -c:a pcm_s16le agent.wav
+   curl -fsS http://127.0.0.1:8765/v1/acoustics/utmos/batch -F file=@agent.wav \
+     -F 'manifest={"agent_channel":0,"turns":[{"turn_id":0,"speech_spans":[{"start_s":0.5,"end_s":2.5}]},{"turn_id":1,"speech_spans":[]}]}' | jq
+   ```
+
+   Expect `schema_version` `"1.0"`, `model` `"UTMOS22 Strong"`, `device`
+   `"cuda"`, turn `"0"` with `status` `"ok"` and `naturalness_score` from 0 to
+   100, and turn `"1"` with `status` `"no_speech"` and null scores. While it
+   runs, `nvidia-smi` lists Sonda's process.
+3. **Limits.** A span past the file's end, a file longer than 300 s, and more
+   than 512 windows each return 422; a second batch sent while one runs
+   returns 503.
+4. **Determinism.** The same request twice returns identical scores. Record
+   the difference between a CUDA run and a CPU run (`SONDA_UTMOS_DEVICE`
+   unset).
+5. **The worker.** `docker exec vox-eval-sondad node /app/sondad.mjs --check`
+   succeeds, and the worker's log has no "on the CPU" warning.
+6. **End to end.** Run an EvalFlow with an agent reply and wait for artifact
+   upload. In Job Details, **Agent Voice Naturalness** shows the score out of
+   10, "N of M agent turns rated by UTMOS", per-turn scores, and beneath the
+   score `UTMOS22 Strong · sonda-utmos-batch-v1 · CUDA`.
+   `SELECT result->'scorer' FROM eval_voice_jobs WHERE eval_result_id = <id>`
+   shows the stored scorer.
 
 ## Environment Variables
 
