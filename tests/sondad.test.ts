@@ -421,13 +421,14 @@ describe("Core and Sonda over HTTP", () => {
     const requests = await Promise.all(batchCalls().map(received));
     expect(requests).toHaveLength(3);
     for (const request of requests) expect(request.frames).toBeLessThanOrEqual(MAX_BATCH_FRAMES);
-    // Cuts fall at a turn boundary (20 s), then between t1's spans (310 s); spans are relative to each chunk.
+    // Cuts fall at a turn boundary (20 s), then between t1's spans (310 s); spans are relative to each chunk,
+    // and a cut chunk ends with its last span (15 s, 30 s), not with the silence up to the cut.
     expect(requests.map((request) => request.manifest.turns)).toEqual([
       [{ turn_id: 0, speech_spans: [{ start_s: 0, end_s: 10 }] }],
       [{ turn_id: 1, speech_spans: [{ start_s: 0, end_s: 10 }] }],
       [{ turn_id: 1, speech_spans: [{ start_s: 0, end_s: 15 }] }],
     ]);
-    expect(requests.map((request) => Math.round(request.seconds))).toEqual([15, 290, 20]);
+    expect(requests.map((request) => Math.round(request.seconds))).toEqual([10, 10, 20]);
     // t1: 10 s at 8.0 and 15 s at 5.0 → 6.2.
     expect(completions()[0].scores).toEqual([[7, 6.2]]);
   }, 30_000);
@@ -672,6 +673,18 @@ describe("batch planning and scoring rules", () => {
       { startFrame: frames(10), endFrame: frames(310), turns: [{ index: 0, spans: [{ start_s: 0, end_s: 300 }], seconds: 300 }] },
       { startFrame: frames(310), endFrame: frames(420), turns: [{ index: 0, spans: [{ start_s: 0, end_s: 100 }], seconds: 100 }] },
     ]);
+  });
+
+  it("ends a cut chunk at the last span it carries, uploading no silence up to the cut", () => {
+    // t1 starts inside t0's request but ends past it, so the cut falls at t1's start (200 s);
+    // the 150 s of silence between t0's end and the cut is not uploaded.
+    expect(planBatches([turn([5, 50]), turn([200, 320])], frames(400))).toEqual([
+      { startFrame: frames(5), endFrame: frames(50), turns: [{ index: 0, spans: [{ start_s: 0, end_s: 45 }], seconds: 45 }] },
+      { startFrame: frames(200), endFrame: frames(400), turns: [{ index: 1, spans: [{ start_s: 0, end_s: 120 }], seconds: 120 }] },
+    ]);
+    // Between two spans of one turn: the chunk ends at the earlier span's end (12.25 s), not at the next span (290 s).
+    const [first] = planBatches([turn([10, 12.25], [290, 330])], frames(340));
+    expect(first).toEqual({ startFrame: frames(10), endFrame: frames(12.25), turns: [{ index: 0, spans: [{ start_s: 0, end_s: 2.25 }], seconds: 2.25 }] });
   });
 
   it("keeps each request under Sonda's 512-window limit, even within 300 s", () => {
