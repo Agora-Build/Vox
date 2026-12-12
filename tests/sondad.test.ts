@@ -241,7 +241,7 @@ describe("Core and Sonda over HTTP", () => {
     expect(state.failures).toBe(0);
   });
 
-  it("releases a job when storage is down, without counting an attempt, and backs off", async () => {
+  it("releases a job when storage is down, without counting an attempt or raising the backoff", async () => {
     core.routes.set("POST /api/vox-eval-sondad/jobs/claim", (_req, res) => { res.setHeader("Content-Type", "application/json"); res.end(JSON.stringify(claim())); });
     core.routes.set(`GET ${jobPath}/recordings/0`, status(503));
     core.routes.set(`POST ${jobPath}/complete`, status(204));
@@ -249,7 +249,7 @@ describe("Core and Sonda over HTTP", () => {
     const wait = await poll({ vox: core.url, sonda: sonda.url, auth, stop: new AbortController().signal, state, log,
       ready: async () => ({}) });
     expect(wait).toBe(5000);
-    expect(state.failures).toBe(1);
+    expect(state.failures).toBe(0);
     expect(completions()).toEqual([{ released: true, reason: "storage-unavailable" }]);
     const complete = core.calls.find((call) => call.path === `${jobPath}/complete`)!;
     expect(complete.headers["x-vox-voice-lease"]).toBe(lease);
@@ -484,12 +484,42 @@ describe("Core and Sonda over HTTP", () => {
     core.routes.set(`GET ${jobPath}/recordings/0`, serve(wav));
     core.routes.set(`POST ${jobPath}/complete`, status(204));
     serveBatches(() => ({ status: 503, body: "{}" }));
-    expect(await poll(options)).toBe(5000);
+    expect(await poll(options)).toBe(5000); // released: the idle delay, not the backoff
     expect(state.sondaVerified).toBe(false);
     expect(batchCalls()).toHaveLength(2); // the job's batch
-    expect(await poll(options)).toBe(10_000); // the probe answers 503 too: not ready, back off further
+    expect(await poll(options)).toBe(5000); // the probe answers 503 too: not ready, the readiness backoff starts
+    expect(state.failures).toBe(1);
     expect(batchCalls()).toHaveLength(3);
     expect(core.calls.filter((call) => call.path.endsWith("/claim"))).toHaveLength(4);
+  });
+
+  it("never lets released jobs delay a healthy one beyond the idle delay", async () => {
+    // Four claims released (storage down, Sonda busy, storage down, Sonda failing), then a job that scores.
+    const plan = ["storage", "busy", "storage", "failing", "ok"] as const;
+    let claimed = -1;
+    const wav = stereoWav(4);
+    core.routes.set("POST /api/vox-eval-sondad/jobs/claim", (_req, res) => {
+      claimed++;
+      res.setHeader("Content-Type", "application/json");
+      res.end(JSON.stringify(batchClaim(wav, [[[1, 2]]])));
+    });
+    core.routes.set(`GET ${jobPath}/recordings/0`, (req, res, body, raw) =>
+      (plan[claimed] === "storage" ? status(503) : serve(wav))(req, res, body, raw));
+    core.routes.set(`POST ${jobPath}/complete`, status(204));
+    serveBatches(() => (plan[claimed] === "busy" ? { status: 503, body: "{}" }
+      : plan[claimed] === "failing" ? { status: 500, body: "{}" } : { body: sondaReport({ 0: okTurn(70) }) }));
+    const state = { failures: 0 };
+    const options = { vox: core.url, sonda: sonda.url, auth, stop: new AbortController().signal, state, log,
+      ready: async () => ({}) };
+    const waits: number[] = [];
+    for (let i = 0; i < plan.length; i++) {
+      waits.push(await poll(options));
+      expect(state.failures, `after claim ${i}`).toBe(0);
+    }
+    expect(waits).toEqual([5000, 5000, 5000, 5000, 0]);
+    expect(completions().map((body) => body.reason ?? body.scores)).toEqual([
+      "storage-unavailable", "scorer-unavailable", "storage-unavailable", "scorer-unavailable", [[7]],
+    ]);
   });
 
   it("is not ready without Sonda's /health, its batch route, or a scored probe; the deploy check accepts a busy slot", async () => {
