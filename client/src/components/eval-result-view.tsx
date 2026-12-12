@@ -4,8 +4,11 @@ import { Button } from "@/components/ui/button";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { ChevronDown, Download, Play, Phone } from "lucide-react";
 import type { EvalResult } from "@shared/schema";
-import { useState, type ReactNode } from "react";
+import { useRef, useState, type ReactNode } from "react";
 import { EvalRecordingPlayer } from "@/components/eval-recording-player";
+import { EvalRecordingInsights } from "@/components/eval-recording-insights";
+import { recordingAnalyses } from "@shared/recording-analysis";
+import type { VoiceNaturalness } from "@shared/voice-naturalness";
 import { isRecordingArtifact } from "@/lib/recording-transcript";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible";
@@ -24,8 +27,10 @@ interface ArtifactFile {
   contentType: string;
 }
 
-export function EvalResultView({ result, beforeScreenshots }: { result: EvalResult; beforeScreenshots?: ReactNode }) {
+export function EvalResultView({ result, beforeScreenshots }: { result: EvalResult & { voiceNaturalness?: VoiceNaturalness }; beforeScreenshots?: ReactNode }) {
   const [recordingName, setRecordingName] = useState("");
+  const [seekRequest, setSeekRequest] = useState<{ file: string; seconds: number }>();
+  const playerRef = useRef<HTMLDivElement>(null);
   const artifactFiles = (result.artifactFiles ?? []) as ArtifactFile[];
   const rawData = (result.rawData ?? {}) as Record<string, unknown>;
   const observation = (rawData.browser_observation as { mode?: unknown } | undefined)?.mode;
@@ -78,6 +83,12 @@ export function EvalResultView({ result, beforeScreenshots }: { result: EvalResu
   const audioFiles = artifactFiles.filter(isRecordingArtifact);
   const recording = audioFiles.find((file) => file.name === recordingName) ?? audioFiles[0];
   const screenshotFiles = artifactFiles.filter(f => /\.(png|jpg|jpeg)$/i.test(f.name));
+  const playAt = (file: string, seconds: number) => {
+    if (!audioFiles.some((audio) => audio.name === file)) return;
+    setRecordingName(file);
+    setSeekRequest({ file, seconds });
+    playerRef.current?.scrollIntoView({ block: "nearest" });
+  };
 
   return (
     <>
@@ -149,6 +160,7 @@ export function EvalResultView({ result, beforeScreenshots }: { result: EvalResu
         </CardHeader>
         <CardContent className="space-y-1">
           <div className="flex justify-between"><span className="text-sm text-muted-foreground">Network</span><span className="text-sm font-mono">{result.networkResilience != null ? `${result.networkResilience}%` : "N/A"}</span></div>
+          {/* eval_results.naturalness is not measured (#217): N/A. Agent voice naturalness is a separate Post-Eval score, shown in its own card. */}
           <div className="flex justify-between"><span className="text-sm text-muted-foreground">Naturalness</span><span className="text-sm font-mono">{result.naturalness != null ? `${result.naturalness}/5` : "N/A"}</span></div>
           <div className="flex justify-between"><span className="text-sm text-muted-foreground">Noise Red.</span><span className="text-sm font-mono">{result.noiseReduction != null ? `${result.noiseReduction}%` : "N/A"}</span></div>
         </CardContent>
@@ -219,14 +231,16 @@ export function EvalResultView({ result, beforeScreenshots }: { result: EvalResu
           <CardDescription>{audioFiles.length} audio file{audioFiles.length !== 1 ? "s" : ""}</CardDescription>
         </CardHeader>
         <CardContent className="space-y-4">
-          {audioFiles.length > 1 && <Select value={recording.name} onValueChange={setRecordingName}>
+          {audioFiles.length > 1 && <Select value={recording.name} onValueChange={(name) => { setRecordingName(name); setSeekRequest(undefined); }}>
             <SelectTrigger aria-label="Choose recording"><SelectValue /></SelectTrigger>
             <SelectContent>{audioFiles.map((file) => <SelectItem key={file.name} value={file.name}>{file.name}</SelectItem>)}</SelectContent>
           </Select>}
-          <EvalRecordingPlayer key={`${result.id}:${recording.name}`} recording={recording} artifacts={artifactFiles} rawData={rawData} />
+          <div ref={playerRef}><EvalRecordingPlayer key={`${result.id}:${recording.name}`} recording={recording} artifacts={artifactFiles} rawData={rawData} seekRequest={seekRequest?.file === recording.name ? seekRequest : undefined} /></div>
         </CardContent>
       </Card>
     )}
+
+    <EvalRecordingInsights recordings={recordingAnalyses(rawData)} voice={result.voiceNaturalness} playAt={audioFiles.length ? playAt : undefined} />
 
     {beforeScreenshots}
 

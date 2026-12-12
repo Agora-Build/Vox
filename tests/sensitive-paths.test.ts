@@ -1,6 +1,12 @@
 import { describe, it, expect } from "vitest";
 import { readFileSync } from "fs";
 import { isSensitiveResponsePath } from "../server/sensitive-paths";
+import { adminRouteFiles } from "./helpers/admin-route-files";
+
+// server/routes.ts plus every other Core module that registers admin routes
+// (server/post-eval-workers.ts issues worker tokens), discovered the same way
+// as tests/admin-routes.test.ts.
+const ROUTE_FILES = Array.from(new Set(["server/routes.ts", ...adminRouteFiles()]));
 
 /**
  * Every route whose handler returns a plaintext credential, discovered by
@@ -12,8 +18,8 @@ import { isSensitiveResponsePath } from "../server/sensitive-paths";
  * stayed missing while the suite was green. A list is only as good as the thing
  * that checks it.
  */
-function credentialReturningRoutes(): { route: string; line: number; text: string }[] {
-  const lines = readFileSync("server/routes.ts", "utf8").split("\n");
+function credentialReturningRoutes(file: string): { route: string; line: number; text: string }[] {
+  const lines = readFileSync(file, "utf8").split("\n");
   const CREDENTIAL = /\b(token|mintSecret|activationUrl|apiKey|secretKey)\b\s*[,:}]/;
   // tokenHash is a digest; tokenId/hasToken are references, not the value.
   // `token: {` is an object literal/type-annotation shape (e.g. call-argument
@@ -28,7 +34,8 @@ function credentialReturningRoutes(): { route: string; line: number; text: strin
     const decl = /app\.(get|post|patch|put|delete)\("([^"]+)"/.exec(raw);
     if (decl) route = decl[2];
     if (!route) return;
-    const isResponseShape = raw.includes("res.json(") || /^\s*(token|mintSecret|activationUrl|apiKey)\s*[,:]/.test(raw);
+    // `.json(`, not only `res.json(`: a chained `res.set(...).status(201).json(...)` is a response too.
+    const isResponseShape = raw.includes(".json(") || /^\s*(token|mintSecret|activationUrl|apiKey)\s*[,:]/.test(raw);
     if (!isResponseShape || !CREDENTIAL.test(raw) || NOT_A_VALUE.test(raw)) return;
     found.push({ route, line: i + 1, text: raw.trim().slice(0, 80) });
   });
@@ -39,11 +46,16 @@ function credentialReturningRoutes(): { route: string; line: number; text: strin
 const concrete = (route: string) => route.replace(/:[A-Za-z0-9_]+/g, "42");
 
 describe("response-body redaction list", () => {
-  it("covers EVERY route in server/routes.ts that returns a credential", () => {
-    const routes = credentialReturningRoutes();
+  it("covers EVERY route in server/routes.ts and the other admin route modules that returns a credential", () => {
+    expect(ROUTE_FILES).toEqual(expect.arrayContaining(["server/routes.ts", "server/post-eval-workers.ts"]));
+    const routes = ROUTE_FILES.flatMap(credentialReturningRoutes);
     // Guard the guard: if the scan silently stops matching, this test would
     // pass vacuously.
     expect(routes.length).toBeGreaterThanOrEqual(8);
+    // Worker creation and rotation both return the plaintext worker token.
+    expect(credentialReturningRoutes("server/post-eval-workers.ts").map((r) => r.route)).toEqual([
+      "/api/admin/post-eval/workers", "/api/admin/post-eval/workers/:id",
+    ]);
 
     const uncovered = [...new Set(routes.map((r) => r.route))]
       .filter((r) => !isSensitiveResponsePath(concrete(r)));
@@ -57,6 +69,7 @@ describe("response-body redaction list", () => {
   });
 
   it("covers per-name and per-job sub-routes by prefix", () => {
+    expect(isSensitiveResponsePath("/api/admin/post-eval/workers/42")).toBe(true);
     expect(isSensitiveResponsePath("/api/secrets/AGORA_CONSOLE_PASSWORD")).toBe(true);
     expect(isSensitiveResponsePath("/api/eval-agent/jobs/123/secrets")).toBe(true);
     for (const route of ["/api/eval-agent/jobs/123/account-session", "/api/brokers/account-session"]) {

@@ -42,6 +42,7 @@ import AdminFundReturns from "@/pages/admin-fund-returns";
 import AdminProviders from "@/pages/admin-providers";
 import AdminRegions from "@/pages/admin-regions";
 import AdminBrokers from "@/pages/admin-brokers";
+import ConsolePostEval from "@/pages/console-post-eval";
 import Privacy from "@/pages/privacy";
 import Terms from "@/pages/terms";
 import Thanks from "@/pages/thanks";
@@ -1000,6 +1001,16 @@ function AdminBrokersWrapper() {
   return <ConsoleLayout><AdminBrokers /></ConsoleLayout>;
 }
 
+function PostEvalWrapper() {
+  const { data: auth, isLoading } = useQuery<AuthStatus>({ queryKey: ["/api/auth/status"] });
+  if (isLoading) return <p className="p-6">Loading...</p>;
+  if (!auth?.initialized) return <ConsoleInit />;
+  if (!auth.user) return <Redirect to="/login" />;
+  return <ConsoleLayout>
+    <ConsolePostEval key={`${auth.user.id}:${auth.user.isAdmin}`} userId={auth.user.id} isAdmin={auth.user.isAdmin} />
+  </ConsoleLayout>;
+}
+
 function PersonalPageWrapper({ usage = false, notifications = false }: { usage?: boolean; notifications?: boolean }) {
   const { data: auth, isLoading } = useQuery<AuthStatus>({ queryKey: ["/api/auth/status"] });
   if (isLoading) return <p className="p-6">Loading...</p>;
@@ -1093,6 +1104,9 @@ function Router() {
       </Route>
       <Route path="/console/brokers">
         <AdminBrokersWrapper />
+      </Route>
+      <Route path="/console/post-eval">
+        <PostEvalWrapper />
       </Route>
       <Route path="/admin/console/providers">
         <Redirect to="/console/providers" />

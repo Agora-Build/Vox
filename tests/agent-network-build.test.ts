@@ -30,6 +30,8 @@ describe("standalone agent network-monitor packaging", () => {
       expect(inputs).toContain("account-session-protocol.ts");
       expect(inputs).toContain("account-session-setup.ts");
       expect(inputs).toContain("account-workspace.ts");
+      expect(inputs).toContain("app/recording-analysis.ts");
+      expect(inputs).toContain("shared/recording-analysis.ts");
       expect(inputs).not.toContain("shared/schema.ts");
       expect(inputs).not.toContain("server/");
       const networkProtocol = Object.entries(result.metafile!.inputs).find(([name]) => name.endsWith("network-event-protocol.ts"))![1];

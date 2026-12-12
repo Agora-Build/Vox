@@ -1,0 +1,14 @@
+{
+  "extends": "./tsconfig.json",
+  "include": ["vox_eval_sondad/*.mjs"],
+  "compilerOptions": {
+    "noEmit": true,
+    "allowJs": true,
+    "checkJs": true,
+    // JSDoc carries the types that matter; untyped locals stay inferred.
+    "noImplicitAny": false,
+    "tsBuildInfoFile": "./node_modules/typescript/tsbuildinfo-sondad",
+    "target": "es2022",
+    "types": ["node"]
+  }
+}

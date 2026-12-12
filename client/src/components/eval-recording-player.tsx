@@ -5,7 +5,7 @@ import { fetchPreview } from "@/lib/preview-fetch";
 
 const MAX_TRANSCRIPT_BYTES = 5 * 1024 * 1024;
 
-export function EvalRecordingPlayer({ recording, artifacts, rawData }: { recording: RecordingArtifact; artifacts: readonly RecordingArtifact[]; rawData: unknown }) {
+export function EvalRecordingPlayer({ recording, artifacts, rawData, seekRequest }: { recording: RecordingArtifact; artifacts: readonly RecordingArtifact[]; rawData: unknown; seekRequest?: { seconds: number } }) {
   const transcriptFile = findRecordingTranscript(recording.name, artifacts);
   const url = transcriptFile?.previewUrl ?? transcriptFile?.url;
   const [loaded, setLoaded] = useState<{ url: string; segments?: AudioTranscriptSegment[]; loading: boolean; error?: string }>();
@@ -46,5 +46,5 @@ export function EvalRecordingPlayer({ recording, artifacts, rawData }: { recordi
   const precise = !!current?.segments?.length;
   return <AudioPlayer src={recording.url} waveformSrc={recording.previewUrl} title={recording.name.split("/").pop()} subtitle={`${recording.name} · ${(recording.size / (1024 * 1024)).toFixed(1)} MB`}
     transcript={precise ? current.segments : fallback} transcriptNote={!precise && fallback.length ? "Turn-level timing; precise speech boundaries are not available." : undefined}
-    transcriptLoading={!!url && (!current || current.loading)} transcriptError={current?.error} downloadUrl={recording.url} />;
+    transcriptLoading={!!url && (!current || current.loading)} transcriptError={current?.error} downloadUrl={recording.url} seekRequest={seekRequest} />;
 }

@@ -5,6 +5,7 @@ dist
 *.md
 .env*
 **/vox-agent.env
+**/vox-eval-sondad.env
 .vscode
 coverage
 tests

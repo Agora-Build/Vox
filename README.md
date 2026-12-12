@@ -102,6 +102,26 @@ notification audience groups are separate from organizations.
 - **Naturalness** - Quality and fluency of AI responses (0-5.0 score) - *Higher is better*
 - **Noise Reduction** - Effectiveness at filtering background noise (%) - *Higher is better*
 
+Network Resilience, Naturalness and Noise Reduction are not measured yet and show as N/A.
+
+**Agent Voice Naturalness** is a separate Post-Eval score out of 10, shown in Job
+Details. A Vox-managed `vox-eval-sondad` worker on a GPU host sends the agent
+channel of each completed job's recording, with aeval's per-turn speech spans,
+to Sonda's batch UTMOS endpoint (`POST /v1/acoustics/utmos/batch`) and reports
+per-turn scores; Core stores them with the recording score and the scorer that
+produced them. A job the worker hands back because of an outage (Sonda or
+storage unavailable) waits longer each time, 1 minute doubling to at most an
+hour, and fails only after 20 such releases, about 14 hours of continuous
+failure. Admins see jobs released repeatedly on **Console > Post-Eval**, where
+**Retry failed** gives them a fresh run (#306). See [Agent Voice Naturalness](docs/DEPLOYMENT.md#agent-voice-naturalness).
+
+**Where eval recordings go.** Eval-run recordings from all completed jobs,
+private and organization jobs included, are sent to the Vox-managed Post-Eval
+workers, which send each recording's agent channel on to Sonda for scoring.
+Recordings uploaded to **Tools > Analyze** are excluded. There is no per-user
+opt-out yet (owner decision 2026-12-12); it will be revisited when users can
+add their own workers (#305).
+
 ---
 
 ## Supported Providers
@@ -291,6 +311,7 @@ Keep migration SQL plain (`CREATE TABLE`, `ALTER TABLE`); each migration runs ex
 | `./scripts/vox-manager.sh [vox_agent] [--env env-file]` | Install, upgrade or roll back eval agent and/or clash runner containers |
 | `./scripts/vox-manager.sh vox [--env path/to/vox-core.env]` | Install Core on a Docker host with an existing Vox database |
 | `./scripts/vox-manager.sh broker auth-session` or `./scripts/vox-manager.sh broker rest` | Install a broker on the Core network |
+| `./scripts/vox-manager.sh vox_eval_sondad` | Install or upgrade the naturalness scorer on a [Sonda GPU host](docs/DEPLOYMENT.md#deploy-the-naturalness-scorer) |
 | `./scripts/vox-manager.sh self` | Update the management script itself, without touching containers |
 
 Core reads `vox-core.env` by default. Set `VOX_CORE_VERSION` to pin the image or
@@ -589,6 +610,7 @@ Vox/
 ├── plugins/             # Optional organizations, credits, payments, notifications, OAuth, and shared agents
 ├── packages/            # Plugin SDK
 ├── vox_eval_agentd/     # Eval agent daemon, plus the auth-session and REST broker images
+├── vox_eval_sondad/     # Post-Eval worker: agent voice naturalness via Sonda's batch UTMOS endpoint (vox-eval-sondad image)
 ├── vox_rest_broker/     # REST broker
 ├── vox_clash_runner/    # Clash match runner
 ├── migrations/          # SQL migrations

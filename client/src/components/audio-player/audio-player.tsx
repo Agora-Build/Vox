@@ -10,7 +10,7 @@ import { WaveformLane } from "./waveform-lane";
 import { formatAudioTime, MAX_TRANSCRIPT_SEGMENTS, MAX_TRANSCRIPT_TEXT, normalizeTranscript, timelineTicks } from "./utils";
 import "./audio-player.css";
 
-export function AudioPlayer({ src, waveformSrc, title = "Recording", subtitle, channels, transcript = [], transcriptLoading, transcriptError, transcriptNote, showTranscript = true, downloadUrl, className, onTimeChange }: AudioPlayerProps) {
+export function AudioPlayer({ src, waveformSrc, title = "Recording", subtitle, channels, transcript = [], transcriptLoading, transcriptError, transcriptNote, showTranscript = true, downloadUrl, className, onTimeChange, seekRequest }: AudioPlayerProps) {
   const rootRef = useRef<HTMLDivElement>(null);
   const timelineRef = useRef<HTMLDivElement>(null);
   const playheadRef = useRef<HTMLDivElement>(null);
@@ -39,6 +39,12 @@ export function AudioPlayer({ src, waveformSrc, title = "Recording", subtitle, c
   }, []);
   const waveform = useWaveform(waveformSrc ?? src, waveformEnabled);
   const playback = usePlayback(src, onFrame, onTimeChange, waveform.data?.duration);
+  const appliedSeek = useRef<typeof seekRequest>(undefined);
+  useEffect(() => {
+    if (!seekRequest || seekRequest === appliedSeek.current || (!playback.duration && !playback.unknownDuration)) return;
+    appliedSeek.current = seekRequest;
+    playback.seek(seekRequest.seconds);
+  }, [seekRequest, playback.duration, playback.unknownDuration, playback.seek]);
   const segments = useMemo(() => normalizeTranscript(transcript), [transcript]);
   const transcriptLimited = useMemo(() => transcript.length > MAX_TRANSCRIPT_SEGMENTS || transcript.slice(0, MAX_TRANSCRIPT_SEGMENTS).some((segment) => typeof segment.text === "string" && segment.text.length > MAX_TRANSCRIPT_TEXT), [transcript]);
   const ticks = useMemo(() => timelineTicks(playback.duration, zoom), [playback.duration, zoom]);

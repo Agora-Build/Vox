@@ -1,5 +1,5 @@
 import { useQuery, useMutation } from "@tanstack/react-query";
-import { useState } from "react";
+import { useRef, useState } from "react";
 import { Card, CardContent } from "@/components/ui/card";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -13,7 +13,9 @@ import { useToast } from "@/hooks/use-toast";
 import { apiRequest, queryClient } from "@/lib/queryClient";
 import { formatSmartTimestamp, formatSite, formatRegion, toYaml } from "@/lib/utils";
 import type { EvalJob, EvalResult } from "@shared/schema";
+import type { VoiceNaturalness } from "@shared/voice-naturalness";
 import { EvalResultView } from "@/components/eval-result-view";
+import { jobDetailRefetchInterval } from "@/lib/post-eval-status";
 import { formatTag, explainSystemReason, isSystemKey, type JobTag } from "@shared/tags";
 import { accessHint } from "@/lib/access-text";
 import { JobEvents } from "@/components/job-events";
@@ -41,7 +43,7 @@ interface AuthStatus {
 
 interface JobDetailResponse {
   job: EvalJob;
-  result: EvalResult | null;
+  result: (EvalResult & { voiceNaturalness?: VoiceNaturalness }) | null;
   evalFlowName: string;
   creatorName: string | null;
   /** Pending only: why it's still waiting — the claim rule run over the agents online now. */
@@ -68,14 +70,15 @@ export default function ConsoleEvalJobDetail({ jobId }: { jobId: number }) {
   const { toast } = useToast();
   const backToJobs = evalJobsHref({ ...readEvalJobsView(useSearch()), tab: "jobs" });
   const { data: auth } = useQuery<AuthStatus>({ queryKey: ["/api/auth/status"] });
+  // When this page first saw the job finished: post-completion polling is bounded from here.
+  const finishedSeenAt = useRef<number | undefined>(undefined);
   const { data, isLoading } = useQuery<JobDetailResponse>({
     queryKey: [`/api/eval-jobs/${jobId}/detail`],
     refetchInterval: (query) => {
-      const job = query.state.data?.job;
-      const artStatus = query.state.data?.result?.artifactStatus;
-      if (job?.status === "pending" || job?.status === "running") return 20000;
-      if (artStatus === "uploading") return 10000;
-      return false;
+      const now = Date.now();
+      const status = query.state.data?.job.status;
+      if (status && status !== "pending" && status !== "running") finishedSeenAt.current ??= now;
+      return jobDetailRefetchInterval(query.state.data, now, finishedSeenAt.current ?? now);
     },
   });
 

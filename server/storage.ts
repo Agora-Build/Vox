@@ -85,6 +85,8 @@ import {
   evalSchedules,
   evalJobs,
   evalResults,
+  evalVoiceJobs,
+  postEvalWorkers,
   apiKeys,
   pricingConfig,
   paymentMethods,
@@ -3713,10 +3715,35 @@ export class DatabaseStorage {
 
   // ==================== EVAL RESULT ARTIFACTS ====================
 
-  async updateEvalResultArtifacts(evalJobId: number, artifactUrl: string, artifactFiles: unknown): Promise<void> {
-    await db.update(evalResults)
-      .set({ artifactUrl, artifactFiles, artifactStatus: 'uploaded' })
-      .where(eq(evalResults.evalJobId, evalJobId));
+  async updateEvalResultArtifacts(
+    evalJobId: number, artifactUrl: string, artifactFiles: unknown,
+    voice?: { resultId: number; inputs: import("@shared/voice-naturalness").VoiceInputs },
+  ): Promise<void> {
+    await db.transaction(async (tx) => {
+      await tx.update(evalResults)
+        .set({ artifactUrl, artifactFiles, artifactStatus: 'uploaded' })
+        .where(eq(evalResults.evalJobId, evalJobId));
+      if (voice?.inputs.length) {
+        // Queue whenever this instance has set up Post-Eval: any worker that
+        // still holds a token, enabled or not. A moment with no enabled
+        // worker (a disable, a token being replaced) must not drop results
+        // for good; the job page says no worker is enabled while one waits.
+        // An instance that never deployed Post-Eval, or revoked every
+        // worker, queues nothing.
+        const [setUp] = await tx.select({ id: postEvalWorkers.id }).from(postEvalWorkers)
+          .where(isNotNull(postEvalWorkers.tokenHash)).limit(1);
+        if (setUp) {
+          // A repeated upload replaces the inputs of a job still waiting, so
+          // it is scored on the latest file list; a job already claimed,
+          // completed or failed keeps the inputs it was scored on.
+          await tx.insert(evalVoiceJobs).values({ evalResultId: voice.resultId, inputs: voice.inputs }).onConflictDoUpdate({
+            target: evalVoiceJobs.evalResultId,
+            set: { inputs: sql`excluded.inputs` },
+            setWhere: sql`eval_voice_jobs.status = 'queued'`,
+          });
+        }
+      }
+    });
   }
 
   async updateEvalResultArtifactStatus(evalJobId: number, status: string): Promise<void> {

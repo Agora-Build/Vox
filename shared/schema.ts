@@ -803,6 +803,36 @@ export const insertEvalResultSchema = createInsertSchema(evalResults).omit({
 export type InsertEvalResult = z.infer<typeof insertEvalResultSchema>;
 export type EvalResult = typeof evalResults.$inferSelect;
 
+export const postEvalWorkers = pgTable("post_eval_workers", {
+  id: serial("id").primaryKey(),
+  name: varchar("name", { length: 80 }).notNull(),
+  tokenHash: text("token_hash").unique(),
+  enabled: boolean("enabled").notNull().default(true),
+  lastSeenAt: timestamp("last_seen_at", { withTimezone: true }),
+});
+
+export const evalVoiceJobs = pgTable("eval_voice_jobs", {
+  evalResultId: integer("eval_result_id").primaryKey().references(() => evalResults.id, { onDelete: "cascade" }),
+  status: text("status").notNull().default("queued"),
+  inputs: jsonb("inputs").notNull(),
+  workerId: integer("worker_id").references(() => postEvalWorkers.id),
+  leaseId: uuid("lease_id"),
+  leaseUntil: timestamp("lease_until", { withTimezone: true }),
+  attempts: integer("attempts").notNull().default(0),
+  availableAt: timestamp("available_at", { withTimezone: true }).notNull().defaultNow(),
+  result: jsonb("result"),
+  // Worker releases (infrastructure failures, no attempt spent) since the job
+  // was queued or last retried; VOICE_MAX_RELEASES of them fail it (#306).
+  releases: integer("releases").notNull().default(0),
+  lastReleaseReason: varchar("last_release_reason", { length: 40 }),
+  lastReleasedAt: timestamp("last_released_at", { withTimezone: true }),
+}, (table) => ({
+  queueIdx: index("eval_voice_jobs_queue_idx").on(table.availableAt, table.evalResultId)
+    .where(sql`${table.status} IN ('queued', 'running')`),
+  workerIdx: index("eval_voice_jobs_worker_idx").on(table.workerId).where(sql`${table.workerId} IS NOT NULL`),
+  statusCheck: check("eval_voice_jobs_status_check", sql`${table.status} IN ('queued', 'running', 'completed', 'failed')`),
+}));
+
 // ==================== USER STORAGE CONFIG ====================
 
 export const userStorageConfig = pgTable("user_storage_config", {
