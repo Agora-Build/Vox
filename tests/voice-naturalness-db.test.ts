@@ -38,7 +38,9 @@ vi.mock("../server/s3", async (original) => ({
 import { pool, storage } from "../server/storage";
 import { registerPostEvalWorkerRoutes } from "../server/post-eval-workers";
 import { exactSize, getVoiceNaturalness, registerVoiceNaturalnessRoutes, summarizeNaturalness, voiceInputs } from "../server/voice-naturalness";
-import { VOICE_AUDIO_LIMIT, VOICE_MAX_RELEASES, VOICE_RELEASE_WARNING } from "../shared/voice-naturalness";
+import {
+  VOICE_AUDIO_LIMIT, VOICE_MAX_RELEASES, VOICE_RELEASE_DELAY_MAX_SECONDS, VOICE_RELEASE_DELAY_SECONDS, VOICE_RELEASE_WARNING,
+} from "../shared/voice-naturalness";
 
 describe.skipIf(!process.env.DATABASE_URL)("voice naturalness queue", () => {
   let base: string;
@@ -257,6 +259,10 @@ describe.skipIf(!process.env.DATABASE_URL)("voice naturalness queue", () => {
       method: "POST", headers: { ...headers, "X-Vox-Voice-Lease": claim.lease, "Content-Type": "application/json" },
       body: JSON.stringify(body),
     });
+  // Seconds the last release holds the job back (both columns come from the same now()).
+  const delay = async (id: number) => (await pool.query(
+    "SELECT EXTRACT(EPOCH FROM available_at - last_released_at)::float8 AS seconds FROM eval_voice_jobs WHERE eval_result_id = $1",
+    [id])).rows[0].seconds as number;
   const releases = async (id: number) => (await pool.query(
     "SELECT releases, last_release_reason, last_released_at > now() - interval '1 minute' AS recent FROM eval_voice_jobs WHERE eval_result_id = $1",
     [id])).rows[0];
@@ -345,12 +351,77 @@ describe.skipIf(!process.env.DATABASE_URL)("voice naturalness queue", () => {
       expect(await releases(id)).toEqual({ releases: 0, last_release_reason: null, recent: null });
       expect(await row(id)).toMatchObject({ status: "queued", attempts: 0 });
       expect(await getVoiceNaturalness(id)).toMatchObject({ status: "queued" });
-      // A fresh run: one release no longer fails it.
+      // A fresh run: one release no longer fails it, and the backoff starts over.
       await releaseAs("storage-unavailable");
       expect(await row(id)).toMatchObject({ status: "queued" });
+      expect(await delay(id)).toBe(VOICE_RELEASE_DELAY_SECONDS);
     } finally {
       warn.mockRestore();
     }
+  });
+
+  it("holds a released job back twice as long after each release, at most an hour", async () => {
+    const worker = await liveWorker();
+    const id = await seedJob();
+    const delays: number[] = [];
+    for (let release = 1; release <= 9; release++) {
+      await pool.query("UPDATE eval_voice_jobs SET available_at = now() WHERE eval_result_id = $1", [id]);
+      const claim = (await claimAs(worker.auth))!;
+      expect((await report(claim, worker.auth, { released: true, reason: "storage-unavailable" })).status).toBe(204);
+      delays.push(await delay(id));
+    }
+    expect(delays).toEqual([60, 120, 240, 480, 960, 1920, 3600, 3600, 3600]);
+    expect([VOICE_RELEASE_DELAY_SECONDS, VOICE_RELEASE_DELAY_MAX_SECONDS]).toEqual([60, 3600]);
+  });
+
+  it("keeps the release count through a per-job failure and clears it with a completed score", async () => {
+    const worker = await liveWorker();
+    const id = await seedJob();
+    const next = async () => {
+      await pool.query("UPDATE eval_voice_jobs SET available_at = now() WHERE eval_result_id = $1", [id]);
+      return (await claimAs(worker.auth))!;
+    };
+    for (let release = 1; release <= 3; release++) {
+      expect((await report(await next(), worker.auth, { released: true, reason: "scorer-unavailable" })).status).toBe(204);
+    }
+    expect((await report(await next(), worker.auth, { failed: true, reason: "audio-unreadable" })).status).toBe(204);
+    expect(await releases(id)).toMatchObject({ releases: 3, last_release_reason: "scorer-unavailable" });
+    expect((await report(await next(), worker.auth, { released: true, reason: "scorer-unavailable" })).status).toBe(204);
+    expect(await delay(id)).toBe(480); // the 4th release, still doubling
+    expect((await report(await next(), worker.auth, { scorer, scores: [[7]] })).status).toBe(204);
+    expect(await releases(id)).toEqual({ releases: 0, last_release_reason: null, recent: null });
+    expect(await getVoiceNaturalness(id)).toMatchObject({ status: "completed", result: { score: 7 } });
+  });
+
+  it("rides out a 20-minute outage and fails a job only after about 14 hours of continuous releases", async () => {
+    const worker = await liveWorker();
+    const id = await seedJob();
+    // A simulated clock: the outage starts at 0 and never ends. Each try (claim, a failing download,
+    // the release) takes TRY seconds of it, and the worker takes the job again as soon as Core lets it.
+    const TRY = 5;
+    let clock = 0;
+    const releasedAt: number[] = [];
+    let atTwentyMinutes: Record<string, unknown> | undefined;
+    for (;;) {
+      await pool.query("UPDATE eval_voice_jobs SET available_at = now() WHERE eval_result_id = $1", [id]);
+      const claim = await claimAs(worker.auth);
+      expect(claim?.id, `try at ${clock} s`).toBe(id);
+      clock += TRY;
+      expect((await report(claim!, worker.auth, { released: true, reason: "storage-unavailable" })).status).toBe(204);
+      releasedAt.push(clock);
+      if ((await row(id)).status === "failed") break;
+      const wait = await delay(id);
+      if (!atTwentyMinutes && clock + wait > 20 * 60) atTwentyMinutes = { ...await row(id), ...await releases(id), dueAt: clock + wait };
+      clock += wait;
+    }
+    // When a 20-minute outage ends the job is still queued, has spent no attempt, and is due about 31 minutes in.
+    expect(atTwentyMinutes).toMatchObject({ status: "queued", attempts: 0, releases: 5, dueAt: 1885 });
+    expect(releasedAt.filter((time) => time <= 20 * 60)).toHaveLength(5);
+    // Continuous failure still reaches the cap: the 20th release, 50,580 s of backoff (14 h 3 min) after the first.
+    expect(releasedAt).toHaveLength(VOICE_MAX_RELEASES);
+    expect(releasedAt[VOICE_MAX_RELEASES - 1] - releasedAt[0] - (VOICE_MAX_RELEASES - 1) * TRY).toBe(50_580);
+    expect(await row(id)).toMatchObject({ status: "failed", attempts: 0 });
+    expect(await getVoiceNaturalness(id)).toEqual({ status: "failed", failureReason: "released-too-often", result: null });
   });
 
   it("names only a job that failed by release as released too often", async () => {

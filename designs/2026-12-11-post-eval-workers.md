@@ -62,7 +62,11 @@ worker.
 Update (#306): a release spends no attempt, so a job released on every try
 would never finish. Core counts releases with the last reason and time, and
 the 20th fails the job as `released-too-often` (Core's own reason, which a
-worker cannot report); Retry failed resets the count with the attempts. The
+worker cannot report); Retry failed resets the count with the attempts. Each
+release holds the job back 60 s × 2^(releases−1), at most an hour, so the cap
+takes at least 50,580 s (14 h 3 min) of continuous failure and a 20-minute
+outage costs a job at most 5 releases; a fixed 60 s hold would have failed
+every waiting job in such an outage. The
 admin queue card shows how many waiting jobs were released three or more times
 and their most common recent reason; job pages show only that such a job failed
 for reasons outside its recording.

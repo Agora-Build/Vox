@@ -7,7 +7,8 @@ import { z } from "zod";
 import { recordingAnalyses } from "@shared/recording-analysis";
 import {
   agentSpeechSeconds, voiceCompletionSchema, voiceFailureSchema, voiceInputsSchema, voiceReleaseSchema,
-  VOICE_AUDIO_LIMIT, VOICE_MAX_ATTEMPTS, VOICE_MAX_RELEASES, type VoiceInputs, type VoiceNaturalness,
+  VOICE_AUDIO_LIMIT, VOICE_MAX_ATTEMPTS, VOICE_MAX_RELEASES, VOICE_RELEASE_DELAY_MAX_SECONDS, VOICE_RELEASE_DELAY_SECONDS,
+  type VoiceInputs, type VoiceNaturalness,
 } from "@shared/voice-naturalness";
 import { previewArtifact } from "./artifact-preview";
 import { artifactStorageFailure, getArtifactObjectStream } from "./s3";
@@ -43,8 +44,6 @@ const LEASE_SECONDS = 90;
 const MAX_ATTEMPTS = VOICE_MAX_ATTEMPTS;
 /** A per-job failure waits this long before another attempt. */
 const RETRY_DELAY_SECONDS = 30;
-/** A released job (infrastructure problem) waits longer, so a worker that hit an outage doesn't take it straight back. */
-const RELEASE_DELAY_SECONDS = 60;
 
 export function voiceInputs(jobId: number, rawData: unknown, files: unknown): VoiceInputs {
   if (!Array.isArray(files)) return [];
@@ -335,15 +334,20 @@ export function registerVoiceNaturalnessRoutes(app: Express) {
         if (release.success) {
           // Infrastructure outage: back to the queue, and the attempt this
           // claim took is returned. The release is counted, and the
-          // VOICE_MAX_RELEASES-th fails the job instead (#306).
+          // VOICE_MAX_RELEASES-th fails the job instead (#306). The job waits
+          // VOICE_RELEASE_DELAY_SECONDS doubled per earlier release (the old
+          // `releases` here), at most VOICE_RELEASE_DELAY_MAX_SECONDS — about
+          // 14 hours of continuous failure to reach the cap. The exponent is
+          // clamped only so power() can't overflow if the cap is ever raised.
           const { rows: [released] } = await client.query<{ status: string; releases: number }>(`
             UPDATE eval_voice_jobs SET worker_id = NULL, lease_id = NULL, lease_until = NULL,
               status = CASE WHEN releases + 1 >= $5 THEN 'failed' ELSE 'queued' END,
               releases = releases + 1, last_release_reason = $4, last_released_at = now(),
-              attempts = GREATEST(attempts - 1, 0), available_at = now() + $3 * interval '1 second'
+              attempts = GREATEST(attempts - 1, 0),
+              available_at = now() + LEAST($3 * power(2, LEAST(releases, 30)), $6) * interval '1 second'
             WHERE eval_result_id = $1 AND lease_id = $2 AND status = 'running' AND lease_until > now()
             RETURNING status, releases
-          `, [claim.id, claim.lease, RELEASE_DELAY_SECONDS, release.data.reason, VOICE_MAX_RELEASES]);
+          `, [claim.id, claim.lease, VOICE_RELEASE_DELAY_SECONDS, release.data.reason, VOICE_MAX_RELEASES, VOICE_RELEASE_DELAY_MAX_SECONDS]);
           if (!released) return 409;
           console.warn(`[post-eval] Worker ${workerId} released result ${claim.id}: ${release.data.reason}`);
           if (released.status === "failed") {
@@ -356,9 +360,14 @@ export function registerVoiceNaturalnessRoutes(app: Express) {
         const result = submission.success ? summarizeNaturalness(claim.inputs, submission.data) : null;
         if (!failure.success && !result) return 400;
         const failed = failure.success;
+        // A completed score clears the release count (and with it the
+        // release backoff); a per-job failure keeps it.
         const updated = await client.query(`
           UPDATE eval_voice_jobs SET worker_id = NULL, lease_id = NULL, lease_until = NULL,
             status = CASE WHEN NOT $3 THEN 'completed' WHEN attempts >= $4 THEN 'failed' ELSE 'queued' END,
+            releases = CASE WHEN $3 THEN releases ELSE 0 END,
+            last_release_reason = CASE WHEN $3 THEN last_release_reason END,
+            last_released_at = CASE WHEN $3 THEN last_released_at END,
             available_at = now() + $6 * interval '1 second', result = $5::jsonb
           WHERE eval_result_id = $1 AND lease_id = $2 AND status = 'running' AND lease_until > now()
         `, [claim.id, claim.lease, failed, MAX_ATTEMPTS, result && !failed ? JSON.stringify(result) : null, RETRY_DELAY_SECONDS]);
