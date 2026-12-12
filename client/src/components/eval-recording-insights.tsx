@@ -1,7 +1,7 @@
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import type { RecordingAnalysis } from "@shared/recording-analysis";
 import type { VoiceNaturalness } from "@shared/voice-naturalness";
-import { voiceStatusText } from "@/lib/post-eval-status";
+import { scorerText, voiceStatusText } from "@/lib/post-eval-status";
 
 function TimeLink({ file, seconds, playAt }: {
   file: string;
@@ -67,7 +67,13 @@ export function EvalRecordingInsights({ recordings, voice, playAt }: {
         <CardDescription>{voiceStatusText(voice)}</CardDescription>
       </CardHeader>
       {voice.result && <CardContent className="space-y-3">
-        <p className="text-2xl font-semibold tabular-nums">{voice.result.score === null ? "Unavailable" : `${voice.result.score.toFixed(1)} / 10`}</p>
+        <div>
+          <p className="text-2xl font-semibold tabular-nums">{voice.result.score === null ? "Unavailable" : `${voice.result.score.toFixed(1)} / 10`}</p>
+          {scorerText(voice.result.scorer) && <p className="text-xs text-muted-foreground" data-testid="voice-scorer"
+            title={voice.result.scorer?.sondaVersion ? `Sonda ${voice.result.scorer.sondaVersion}` : undefined}>
+            {scorerText(voice.result.scorer)}
+          </p>}
+        </div>
         {voice.result.recordings.map((recording) => <div key={recording.file} className="space-y-1">
           <p className="break-all text-xs font-medium">{recording.file}</p>
           <ul className="flex flex-wrap gap-x-4 gap-y-1">

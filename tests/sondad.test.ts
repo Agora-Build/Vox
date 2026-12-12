@@ -2,26 +2,32 @@ import { createHash } from "node:crypto";
 import { execFile } from "node:child_process";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
+import { existsSync, readFileSync } from "node:fs";
 import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
 import {
-  checkSondaUrl, describeError, downloadRecording, InfraFailure, isPrivateAddress, JobFailure,
-  poll, renewLease, sondaReady, toTenPointScale, validateClaim, work,
+  BATCH_PATH, batchTimeoutMs, checkSondaUrl, combineParts, describeError, downloadRecording, InfraFailure,
+  isPrivateAddress, JobFailure, MAX_BATCH_FRAMES, planBatches, poll, renewLease, SCORER_ID, scorerFor, sondaReady,
+  SPEECH_RATE, toTenPointScale, turnScore, validateClaim, windowCount, work,
 } from "../vox_eval_sondad/sondad.mjs";
 
 /**
  * vox-eval-sondad (vox_eval_sondad/sondad.mjs) against stub Core and Sonda
- * HTTP servers. Covers what does not depend on how Sonda is asked to score:
- * the SONDA_URL rule, claim validation, the 0-100 → 0-10 scale, the recording
- * download and its hash check, lease renewal, claiming only while Sonda is
- * ready, and the infrastructure / per-job / lease-lost reports.
+ * HTTP servers: the SONDA_URL rule, claim validation, the 0-100 → 0-10 scale,
+ * the recording download and its hash check, lease renewal, and the
+ * infrastructure / per-job / lease-lost reports; and Sonda's batch UTMOS
+ * contract (Sonda src/acoustic_batch.rs, src/main.rs score_utmos_batch) —
+ * the request (agent channel only, turn indexes as ids, clamped and merged
+ * spans), chunking past 300 s and 512 windows, mapping results by id, the
+ * readiness probe, and how each Sonda answer is classified.
  */
 
-type Handler = (req: IncomingMessage, res: ServerResponse, body: string) => void | Promise<void>;
-interface Stub { url: URL; calls: Array<{ method: string; path: string; headers: IncomingMessage["headers"]; body: string }>; routes: Map<string, Handler>; server: Server }
+type Handler = (req: IncomingMessage, res: ServerResponse, body: string, raw: Buffer) => void | Promise<void>;
+interface Call { method: string; path: string; headers: IncomingMessage["headers"]; body: string; raw: Buffer }
+interface Stub { url: URL; calls: Call[]; routes: Map<string, Handler>; server: Server }
 
 async function stub(): Promise<Stub> {
   const calls: Stub["calls"] = [];
@@ -29,12 +35,13 @@ async function stub(): Promise<Stub> {
   const server = createServer(async (req, res) => {
     const chunks: Buffer[] = [];
     for await (const chunk of req) chunks.push(chunk as Buffer);
-    const body = Buffer.concat(chunks).toString();
+    const raw = Buffer.concat(chunks);
+    const body = raw.toString();
     const path = new URL(req.url!, "http://stub").pathname;
-    calls.push({ method: req.method!, path, headers: req.headers, body });
+    calls.push({ method: req.method!, path, headers: req.headers, body, raw });
     const handler = routes.get(`${req.method} ${path}`);
     if (!handler) { res.statusCode = 404; res.end(); return; }
-    await handler(req, res, body);
+    await handler(req, res, body, raw);
   });
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
   return { url: new URL(`http://127.0.0.1:${(server.address() as AddressInfo).port}`), calls, routes, server };
@@ -107,6 +114,7 @@ describe("claim validation and scale", () => {
       { turns: [{ id: "t", startS: "1", endS: 2 }] },
       { turns: [{ id: "t", startS: 1, endS: 3, spans: [{ startS: 0.5, endS: 2 }] }] },
       { turns: [{ id: "t", startS: 1, endS: 3, spans: [{ startS: 2, endS: 1.5 }] }] },
+      { turns: [{ id: "t", startS: 1, endS: 2 }] }, // no agent speech spans
       { recordingId: "sha256:short" }, { size: 0 },
     ];
     for (const overrides of bad) {
@@ -211,16 +219,12 @@ describe("Core and Sonda over HTTP", () => {
     expect(renews()).toBe(1);
   });
 
-  it("reports Sonda readiness as an infrastructure failure", async () => {
-    sonda.routes.set("GET /v1/profiles", status(503));
-    expect(await rejection(sondaReady(sonda.url, new AbortController().signal))).toMatchObject({ name: "InfraFailure", reason: "scorer-unavailable" });
-  });
 
   it("claims nothing while Sonda is not ready, backing off, and claims again once it is", async () => {
     let ready = false;
     const isReady = async () => {
       if (!ready) throw new InfraFailure("scorer-unavailable", "Sonda is not ready: TypeError: fetch failed");
-      return { version: "1.0.0" };
+      return {};
     };
     core.routes.set("POST /api/vox-eval-sondad/jobs/claim", status(204));
     const state = { failures: 0 };
@@ -242,7 +246,7 @@ describe("Core and Sonda over HTTP", () => {
     core.routes.set(`POST ${jobPath}/complete`, status(204));
     const state = { failures: 0 };
     const wait = await poll({ vox: core.url, sonda: sonda.url, auth, stop: new AbortController().signal, state, log,
-      ready: async () => ({ version: "1.0.0" }) });
+      ready: async () => ({}) });
     expect(wait).toBe(5000);
     expect(state.failures).toBe(1);
     expect(completions()).toEqual([{ released: true, reason: "storage-unavailable" }]);
@@ -255,7 +259,7 @@ describe("Core and Sonda over HTTP", () => {
   it("fails a job for its own recording or input, counting an attempt", async () => {
     core.routes.set(`GET ${jobPath}/recordings/0`, serve(Buffer.from("RIFF-agent-recordinx")));
     core.routes.set(`POST ${jobPath}/complete`, status(204));
-    const base = { vox: core.url, sonda: sonda.url, auth, stop: new AbortController().signal, profile: { version: "1.0.0" }, log };
+    const base = { vox: core.url, sonda: sonda.url, auth, stop: new AbortController().signal, log };
     expect(await work({ ...base, claim: claim() })).toEqual({ outcome: "failed", reason: "recording-mismatch" });
     expect(await work({ ...base, claim: claim({ agentChannel: 5 }) })).toEqual({ outcome: "failed", reason: "invalid-input" });
     expect(completions()).toEqual([{ failed: true, reason: "recording-mismatch" }, { failed: true, reason: "invalid-input" }]);
@@ -266,7 +270,7 @@ describe("Core and Sonda over HTTP", () => {
   it("reports nothing once the lease is lost, whether Core says so or the renewal does", async () => {
     core.routes.set(`POST ${jobPath}/complete`, status(204));
     core.routes.set(`GET ${jobPath}/recordings/0`, status(409));
-    const base = { vox: core.url, sonda: sonda.url, auth, stop: new AbortController().signal, profile: { version: "1.0.0" }, log };
+    const base = { vox: core.url, sonda: sonda.url, auth, stop: new AbortController().signal, log };
     expect(await work({ ...base, claim: claim() })).toEqual({ outcome: "lease-lost" });
 
     // The download hangs; the renewal (every 20 ms here) is told the lease is gone.
@@ -283,8 +287,351 @@ describe("Core and Sonda over HTTP", () => {
     core.routes.set(`POST ${jobPath}/complete`, status(204));
     const stop = new AbortController();
     setTimeout(() => stop.abort(), 50);
-    expect(await work({ vox: core.url, sonda: sonda.url, auth, stop: stop.signal, profile: { version: "1.0.0" }, log, claim: claim() }))
+    expect(await work({ vox: core.url, sonda: sonda.url, auth, stop: stop.signal, log, claim: claim() }))
       .toEqual({ outcome: "released", reason: "worker-stopping" });
     expect(completions()).toEqual([{ released: true, reason: "worker-stopping" }]);
+  });
+
+  // ---- Sonda's batch UTMOS endpoint
+
+  const sondaVersion = `ghcr.io/agora-build/sonda@sha256:${"c".repeat(64)}`;
+  const okTurn = (score: unknown) => ({ status: "ok", utmos: 3.5, mean: 3.6, p10: 3.2, naturalness_score: score, window_count: 1 });
+  const noSpeech = { status: "no_speech", utmos: null, mean: null, p10: null, naturalness_score: null, window_count: 0 };
+  /** A batch response as Sonda writes it: `turns` is a BTreeMap, so its keys come in lexicographic order ("10" before "2"). */
+  const sondaReport = (turns: Record<string, unknown>, device: string | null = "cuda") => {
+    const entries = Object.keys(turns).sort().map((key) => `${JSON.stringify(key)}:${JSON.stringify(turns[key])}`);
+    return `{"schema_version":"1.0","model":"UTMOS22 Strong","device":${JSON.stringify(device)},"duration_s":10,`
+      + `"agent_channel":0,"turns":{${entries.join(",")}}}`;
+  };
+  /** The multipart request Sonda received: its fields, manifest and uploaded WAV. */
+  const received = async (call: Call) => {
+    const form = await new Response(call.raw, { headers: { "content-type": String(call.headers["content-type"]) } }).formData();
+    const file = form.get("file") as File;
+    const wav = Buffer.from(await file.arrayBuffer());
+    const frames = wav.readUInt32LE(40) / 2;
+    let peak = 0;
+    for (let i = 44; i + 1 < wav.length; i += 2) peak = Math.max(peak, Math.abs(wav.readInt16LE(i)));
+    return {
+      fields: [...form.keys()], fileName: file.name, manifest: JSON.parse(String(form.get("manifest"))),
+      channels: wav.readUInt16LE(22), rate: wav.readUInt32LE(24), bits: wav.readUInt16LE(34), frames, seconds: frames / SPEECH_RATE, peak,
+    };
+  };
+  const batchCalls = () => sonda.calls.filter((call) => call.method === "POST" && call.path === BATCH_PATH);
+  /** Answer each batch from `answer`, given the request's manifest and its number (0-based). */
+  const serveBatches = (answer: (manifest: any, index: number) => { status?: number; body: string }) => {
+    let index = 0;
+    sonda.routes.set(`POST ${BATCH_PATH}`, async (req, res, _body, raw) => {
+      const form = await new Response(raw, { headers: { "content-type": String(req.headers["content-type"]) } }).formData();
+      const reply = answer(JSON.parse(String(form.get("manifest"))), index++);
+      res.statusCode = reply.status ?? 200;
+      res.setHeader("Content-Type", "application/json");
+      res.end(reply.body);
+    });
+  };
+  /** A 16-bit stereo WAV: channel 0 (the user) silent, channel 1 (the agent) a 1 kHz tone. */
+  const stereoWav = (seconds: number, rate = 8000) => {
+    const frames = Math.round(seconds * rate);
+    const data = Buffer.alloc(frames * 4);
+    for (let i = 0; i < frames; i++) data.writeInt16LE(Math.round(8000 * Math.sin(2 * Math.PI * 1000 * i / rate)), i * 4 + 2);
+    const header = Buffer.alloc(44);
+    header.write("RIFF", 0); header.writeUInt32LE(36 + data.length, 4); header.write("WAVEfmt ", 8);
+    header.writeUInt32LE(16, 16); header.writeUInt16LE(1, 20); header.writeUInt16LE(2, 22);
+    header.writeUInt32LE(rate, 24); header.writeUInt32LE(rate * 4, 28); header.writeUInt16LE(4, 32); header.writeUInt16LE(16, 34);
+    header.write("data", 36); header.writeUInt32LE(data.length, 40);
+    return Buffer.concat([header, data]);
+  };
+  const batchClaim = (wav: Buffer, turns: Array<Array<[number, number]>>, agentChannel = 1) => ({
+    id: 41, lease,
+    recordings: [{ name: "recordings/session.wav", size: wav.length, agentChannel,
+      recordingId: `sha256:${createHash("sha256").update(wav).digest("hex")}`,
+      turns: turns.map((spans, index) => ({ id: `t${index}`, startS: Math.min(...spans.map(([start]) => start)),
+        endS: Math.max(...spans.map(([, end]) => end)), spans: spans.map(([startS, endS]) => ({ startS, endS })) })) }],
+  });
+  const runBatch = (wav: Buffer, turns: Array<Array<[number, number]>>, extra: Record<string, unknown> = {}) => {
+    core.routes.set(`GET ${jobPath}/recordings/0`, serve(wav));
+    core.routes.set(`POST ${jobPath}/complete`, status(204));
+    core.routes.set(`POST ${jobPath}/renew`, status(204));
+    return work({ vox: core.url, sonda: sonda.url, auth, stop: new AbortController().signal, log, sondaVersion,
+      claim: batchClaim(wav, turns), ...extra });
+  };
+
+  it("sends one batch per recording: the agent channel only, turn indexes as ids, spans clamped, merged and dropped when empty", async () => {
+    serveBatches(() => ({ body: sondaReport({ 0: okTurn(80), 1: noSpeech, 4: okTurn(50.5) }) }));
+    const outcome = await runBatch(stereoWav(10), [
+      [[1, 2], [1.5, 2.5]], // overlapping: merged into 1-2.5
+      [[8, 12]], // runs past the 10 s recording: clamped
+      [[11, 13]], // entirely past the end: nothing to score, not sent
+      [[5, 5.00001]], // rounds to no samples: not sent
+      [[3, 4], [4, 4.5]], // touching: merged into 3-4.5
+    ]);
+    expect(outcome).toEqual({ outcome: "completed" });
+    expect(batchCalls()).toHaveLength(1);
+    const request = await received(batchCalls()[0]);
+    expect(request.fields.sort()).toEqual(["file", "manifest"]);
+    expect(request.fileName).toBe("agent.wav");
+    // The agent channel alone, as 16 kHz 16-bit mono: the user's silent channel would read as silence.
+    expect({ channels: request.channels, rate: request.rate, bits: request.bits }).toEqual({ channels: 1, rate: 16000, bits: 16 });
+    expect(request.peak).toBeGreaterThan(4000);
+    expect(request.seconds).toBeCloseTo(10, 2);
+    expect(request.manifest).toEqual({
+      agent_channel: 0,
+      turns: [
+        { turn_id: 0, speech_spans: [{ start_s: 1, end_s: 2.5 }] },
+        { turn_id: 1, speech_spans: [{ start_s: 8, end_s: request.seconds }] },
+        { turn_id: 4, speech_spans: [{ start_s: 3, end_s: 4.5 }] },
+      ],
+    });
+    // 0-100 → 0-10; no speech and unsent turns are null, never a default.
+    expect(completions()).toEqual([{
+      scorer: { id: SCORER_ID, schemaVersion: "1.0", model: "UTMOS22 Strong", device: "cuda", sondaVersion },
+      scores: [[8, null, null, null, 5.05]],
+    }]);
+  });
+
+  it("maps results back by turn id, never by position, and leaves missing or invalid scores null", async () => {
+    // 13 turns: Sonda's keys arrive as "0","1","10","11","12","2",…; "3" is missing, an extra "99" appears.
+    const turns = Array.from({ length: 13 }, (_, index): Array<[number, number]> => [[index * 0.5, index * 0.5 + 0.4]]);
+    serveBatches((manifest) => {
+      const answer: Record<string, unknown> = { 99: okTurn(1) };
+      for (const { turn_id: id } of manifest.turns) answer[id] = okTurn(40 + id);
+      delete answer[3];
+      answer[5] = okTurn(null); // "ok" without a score
+      answer[6] = okTurn(150); // off the 0-100 scale
+      answer[7] = { ...okTurn(70), status: "weird" };
+      answer[8] = okTurn("70");
+      return { body: sondaReport(answer) };
+    });
+    expect(await runBatch(stereoWav(10), turns)).toEqual({ outcome: "completed" });
+    expect((await received(batchCalls()[0])).manifest.turns.map((turn: { turn_id: number }) => turn.turn_id))
+      .toEqual(Array.from({ length: 13 }, (_, id) => id));
+    const expected = turns.map((_, id) => ([3, 5, 6, 7, 8].includes(id) ? null : (40 + id) / 10));
+    expect(completions()[0].scores).toEqual([expected]);
+    expect(logs.join("\n")).toContain("no valid score for 5 turn part(s)");
+  });
+
+  it("splits a recording longer than 300 s into chunks, re-bases spans and weights a split turn by its speech", async () => {
+    // t0 at 5-15 s; t1 spans 20-30 s and 310-325 s, longer than one request may be, so it must be split.
+    serveBatches((manifest, index) => ({
+      body: sondaReport(Object.fromEntries(manifest.turns.map((turn: { turn_id: number }) =>
+        [turn.turn_id, okTurn(turn.turn_id === 0 ? 70 : index === 1 ? 80 : 50)]))),
+    }));
+    expect(await runBatch(stereoWav(330), [[[5, 15]], [[20, 30], [310, 325]]])).toEqual({ outcome: "completed" });
+    const requests = await Promise.all(batchCalls().map(received));
+    expect(requests).toHaveLength(3);
+    for (const request of requests) expect(request.frames).toBeLessThanOrEqual(MAX_BATCH_FRAMES);
+    // Cuts fall at a turn boundary (20 s), then between t1's spans (310 s); spans are relative to each chunk.
+    expect(requests.map((request) => request.manifest.turns)).toEqual([
+      [{ turn_id: 0, speech_spans: [{ start_s: 0, end_s: 10 }] }],
+      [{ turn_id: 1, speech_spans: [{ start_s: 0, end_s: 10 }] }],
+      [{ turn_id: 1, speech_spans: [{ start_s: 0, end_s: 15 }] }],
+    ]);
+    expect(requests.map((request) => Math.round(request.seconds))).toEqual([15, 290, 20]);
+    // t1: 10 s at 8.0 and 15 s at 5.0 → 6.2.
+    expect(completions()[0].scores).toEqual([[7, 6.2]]);
+  }, 30_000);
+
+  it("releases the job without spending an attempt when Sonda is busy, unreachable, timing out or failing", async () => {
+    const cases: Array<[string, () => void, Record<string, unknown>?]> = [
+      ["busy (503)", () => serveBatches(() => ({ status: 503, body: '{"detail":"A UTMOS batch is already running. Retry the batch."}' }))],
+      ["model failure (500)", () => serveBatches(() => ({ status: 500, body: '{"detail":"Sonda could not complete the request."}' }))],
+      ["no batch route (404)", () => sonda.routes.delete(`POST ${BATCH_PATH}`)],
+      ["another contract", () => serveBatches(() => ({ body: sondaReport({ 0: okTurn(70) }).replace('"1.0"', '"2.0"') }))],
+      ["timeout", () => sonda.routes.set(`POST ${BATCH_PATH}`, () => {}), { batchTimeout: () => 200 }],
+    ];
+    for (const [label, arrange, extra] of cases) {
+      core.calls.length = 0;
+      arrange();
+      expect(await runBatch(stereoWav(4), [[[1, 2]]], extra), label).toEqual({ outcome: "released", reason: "scorer-unavailable" });
+      expect(completions(), label).toEqual([{ released: true, reason: "scorer-unavailable" }]);
+    }
+    const closed = await stub();
+    closed.server.close();
+    core.calls.length = 0;
+    expect(await runBatch(stereoWav(4), [[[1, 2]]], { sonda: closed.url })).toEqual({ outcome: "released", reason: "scorer-unavailable" });
+  }, 20_000);
+
+  it("fails the job, counting an attempt, when Sonda refuses its input, and logs Sonda's reason", async () => {
+    const detail = 'Speech spans for turn "0" must satisfy 0 <= start_s < end_s <= the recording duration.';
+    for (const code of [422, 400]) {
+      core.calls.length = 0;
+      logs.length = 0;
+      serveBatches(() => ({ status: code, body: JSON.stringify({ detail }) }));
+      expect(await runBatch(stereoWav(4), [[[1, 2]]])).toEqual({ outcome: "failed", reason: "scorer-rejected" });
+      expect(completions()).toEqual([{ failed: true, reason: "scorer-rejected" }]);
+      expect(logs.join("\n")).toContain(`HTTP ${code}: ${detail}`);
+    }
+  });
+
+  it("verifies Sonda with a probe batch only at startup and after an outage, reading /health before every claim", async () => {
+    sonda.routes.set("GET /health", (_req, res) => { res.end('{"status":"ok","service":"sonda"}'); });
+    sonda.routes.set("GET /openapi.json", (_req, res) => { res.end(JSON.stringify({ paths: { [BATCH_PATH]: { post: {} } } })); });
+    serveBatches(() => ({ body: sondaReport({ 0: okTurn(61) }) }));
+    core.routes.set("POST /api/vox-eval-sondad/jobs/claim", status(204));
+    const state: { failures: number; sondaVerified?: boolean } = { failures: 0 };
+    const options = { vox: core.url, sonda: sonda.url, auth, stop: new AbortController().signal, state, log };
+    for (let i = 0; i < 3; i++) expect(await poll(options)).toBe(5000);
+    expect(sonda.calls.filter((call) => call.path === "/health")).toHaveLength(3);
+    expect(batchCalls()).toHaveLength(1); // the startup probe, not one per claim
+    const probe = await received(batchCalls()[0]);
+    expect(probe.manifest).toEqual({ agent_channel: 0, turns: [{ turn_id: 0, speech_spans: [{ start_s: 0, end_s: 1 }] }] });
+    expect(probe.seconds).toBe(1);
+
+    // A claim released because Sonda failed: the next turn of the loop probes again before claiming.
+    const wav = stereoWav(4);
+    core.routes.set("POST /api/vox-eval-sondad/jobs/claim", (_req, res) => { res.setHeader("Content-Type", "application/json"); res.end(JSON.stringify(batchClaim(wav, [[[1, 2]]]))); });
+    core.routes.set(`GET ${jobPath}/recordings/0`, serve(wav));
+    core.routes.set(`POST ${jobPath}/complete`, status(204));
+    serveBatches(() => ({ status: 503, body: "{}" }));
+    expect(await poll(options)).toBe(5000);
+    expect(state.sondaVerified).toBe(false);
+    expect(batchCalls()).toHaveLength(2); // the job's batch
+    expect(await poll(options)).toBe(10_000); // the probe answers 503 too: not ready, back off further
+    expect(batchCalls()).toHaveLength(3);
+    expect(core.calls.filter((call) => call.path.endsWith("/claim"))).toHaveLength(4);
+  });
+
+  it("is not ready without Sonda's /health, its batch route, or a scored probe; the deploy check accepts a busy slot", async () => {
+    const signal = new AbortController().signal;
+    const notReady = async (options?: { probe?: boolean; busyIsReady?: boolean }) =>
+      expect(await rejection(sondaReady(sonda.url, signal, options))).toMatchObject({ name: "InfraFailure", reason: "scorer-unavailable" });
+    sonda.routes.set("GET /health", status(503));
+    await notReady({ probe: false });
+    sonda.routes.set("GET /health", (_req, res) => { res.end('{"status":"ok","service":"sonda"}'); });
+    expect(await sondaReady(sonda.url, signal, { probe: false })).toEqual({});
+    expect(sonda.calls.map((call) => call.path)).toEqual(["/health", "/health"]);
+    // /health stays green while the model cannot load or the build predates the batch route.
+    sonda.routes.set("GET /openapi.json", (_req, res) => { res.end(JSON.stringify({ paths: { "/v1/evaluations": { post: {} } } })); });
+    await notReady();
+    sonda.routes.set("GET /openapi.json", (_req, res) => { res.end(JSON.stringify({ paths: { [BATCH_PATH]: { post: {} } } })); });
+    serveBatches(() => ({ status: 500, body: '{"detail":"Sonda could not complete the request."}' }));
+    await notReady();
+    serveBatches(() => ({ body: sondaReport({ 0: noSpeech }, null) }));
+    await notReady();
+    serveBatches(() => ({ status: 503, body: "{}" }));
+    await notReady();
+    expect(await sondaReady(sonda.url, signal, { busyIsReady: true })).toEqual({});
+    serveBatches(() => ({ body: sondaReport({ 0: okTurn(55) }, "cpu") }));
+    expect(await sondaReady(sonda.url, signal)).toEqual({ device: "cpu" });
+  });
+});
+
+describe("batch planning and scoring rules", () => {
+  const frames = (seconds: number) => Math.round(seconds * SPEECH_RATE);
+  const turn = (...spans: Array<[number, number]>) => ({ spans: spans.map(([startS, endS]) => ({ startS, endS })) });
+  /** Sonda's checks on one manifest (acoustic_batch.rs into_windows, audio.rs decode), plus the 300 s cap. */
+  const checkBatch = (batch: ReturnType<typeof planBatches>[number], totalFrames: number) => {
+    const length = batch.endFrame - batch.startFrame;
+    expect(length).toBeGreaterThan(0);
+    expect(length).toBeLessThanOrEqual(MAX_BATCH_FRAMES);
+    expect(batch.endFrame).toBeLessThanOrEqual(totalFrames);
+    const ids = batch.turns.map((item) => item.index);
+    expect(new Set(ids).size).toBe(ids.length);
+    expect(ids).toEqual([...ids].sort((a, b) => a - b));
+    let windows = 0;
+    for (const item of batch.turns) {
+      expect(item.spans.length).toBeGreaterThan(0);
+      for (const span of item.spans) {
+        expect(span.start_s).toBeGreaterThanOrEqual(0);
+        expect(span.start_s).toBeLessThan(span.end_s);
+        expect(span.end_s).toBeLessThanOrEqual(length / SPEECH_RATE);
+        windows += windowCount(span.start_s, span.end_s);
+      }
+    }
+    expect(windows).toBeLessThanOrEqual(512);
+  };
+
+  it("sends a recording within Sonda's limits whole, with the spans as they are", () => {
+    expect(planBatches([turn([1, 2]), turn([3, 4])], frames(300))).toEqual([{
+      startFrame: 0, endFrame: frames(300),
+      turns: [{ index: 0, spans: [{ start_s: 1, end_s: 2 }], seconds: 1 }, { index: 1, spans: [{ start_s: 3, end_s: 4 }], seconds: 1 }],
+    }]);
+    expect(planBatches([turn([400, 410])], frames(300))).toEqual([]); // nothing inside the recording
+  });
+
+  it("cuts through a span only when a turn's single span is longer than a request may be", () => {
+    const batches = planBatches([turn([10, 410])], frames(420));
+    expect(batches).toEqual([
+      { startFrame: frames(10), endFrame: frames(310), turns: [{ index: 0, spans: [{ start_s: 0, end_s: 300 }], seconds: 300 }] },
+      { startFrame: frames(310), endFrame: frames(420), turns: [{ index: 0, spans: [{ start_s: 0, end_s: 100 }], seconds: 100 }] },
+    ]);
+  });
+
+  it("keeps each request under Sonda's 512-window limit, even within 300 s", () => {
+    // 600 spans of 0.3 s every 0.45 s in two turns: one window each, 600 in all.
+    const spans = (offset: number) => Array.from({ length: 300 }, (_, i): [number, number] => [offset + i * 0.45, offset + i * 0.45 + 0.3]);
+    const totalFrames = frames(280);
+    const batches = planBatches([turn(...spans(0)), turn(...spans(135))], totalFrames);
+    expect(batches.length).toBe(2);
+    for (const batch of batches) checkBatch(batch, totalFrames);
+    const sent = batches.flatMap((batch) => batch.turns.flatMap((item) => item.spans)).length;
+    expect(sent).toBe(600);
+  });
+
+  it("plans every recording within Sonda's checks and loses no speech", () => {
+    let seed = 7;
+    const random = () => ((seed = (seed * 1103515245 + 12345) % 2 ** 31) / 2 ** 31);
+    for (let round = 0; round < 25; round++) {
+      const totalS = 60 + random() * 3600;
+      const turns: Array<ReturnType<typeof turn>> = [];
+      for (let at = random() * 10; at < totalS + 20;) {
+        const spans: Array<[number, number]> = [];
+        const count = 1 + Math.floor(random() * (random() < 0.1 ? 60 : 6));
+        for (let i = 0; i < count; i++) {
+          const length = random() < 0.05 ? 20 + random() * 400 : 0.2 + random() * 6;
+          spans.push([at, at + length]);
+          at += length + random() * 1.5;
+        }
+        turns.push(turn(...spans));
+        at += random() * (random() < 0.05 ? 400 : 8);
+      }
+      const totalFrames = frames(totalS);
+      const batches = planBatches(turns, totalFrames);
+      for (const batch of batches) checkBatch(batch, totalFrames);
+      // Speech sent per turn equals its spans clamped to the recording, less at most a sample per cut.
+      const sent = new Map<number, number>();
+      for (const batch of batches) for (const item of batch.turns) sent.set(item.index, (sent.get(item.index) ?? 0) + item.seconds);
+      turns.forEach((item, index) => {
+        const expected = item.spans.reduce((total, span) => total + Math.max(0, Math.min(span.endS, totalFrames / SPEECH_RATE) - span.startS), 0);
+        expect(sent.get(index) ?? 0).toBeCloseTo(expected, 2);
+      });
+    }
+  });
+
+  it("reads a turn's score by id: 0-100 becomes 0-10, anything else is null", () => {
+    const turns = { 0: { status: "ok", naturalness_score: 73.4 }, 1: { status: "no_speech", naturalness_score: null },
+      2: { status: "ok", naturalness_score: 101 }, 3: { status: "ok", naturalness_score: null }, 4: { status: "ok" } };
+    expect(turnScore(turns, "0")).toBeCloseTo(7.34);
+    for (const id of ["1", "2", "3", "4", "5", "toString", "__proto__"]) expect(turnScore(turns, id), id).toBeNull();
+  });
+
+  it("combines a split turn by seconds of speech and skips unscored parts", () => {
+    expect(combineParts([{ score: 8, seconds: 10 }, { score: 5, seconds: 15 }])).toBe(6.2);
+    expect(combineParts([{ score: 8, seconds: 10 }, { score: null, seconds: 15 }])).toBe(8);
+    expect(combineParts([{ score: null, seconds: 10 }])).toBeNull();
+    expect(combineParts([])).toBeNull();
+  });
+
+  it("derives the request timeout from the speech sent, between a floor and a ceiling", () => {
+    expect(batchTimeoutMs(0)).toBe(60_000);
+    expect(batchTimeoutMs(12.2)).toBe(73_000);
+    expect(batchTimeoutMs(300)).toBe(360_000);
+    expect(batchTimeoutMs(10_000)).toBe(360_000);
+  });
+
+  it("names the scorer: batch UTMOS, its contract, the device and SONDA_VERSION", () => {
+    expect(scorerFor(new Set(["cuda"]), "v3.1.0-cuda"))
+      .toEqual({ id: "sonda-utmos-batch-v1", schemaVersion: "1.0", model: "UTMOS22 Strong", device: "cuda", sondaVersion: "v3.1.0-cuda" });
+    expect(scorerFor(new Set(["cuda", "cpu"]))).toMatchObject({ device: "mixed" });
+    expect(scorerFor(new Set())).toEqual({ id: "sonda-utmos-batch-v1", schemaVersion: "1.0", model: "UTMOS22 Strong", device: null });
+  });
+
+  it("has no per-turn profile machinery left", () => {
+    expect(existsSync("vox_eval_sondad/profiles")).toBe(false);
+    const worker = readFileSync("vox_eval_sondad/sondad.mjs", "utf8");
+    for (const legacy of ["/v1/profiles", "/v1/evaluations", "vox_naturalness", "profileVersion"]) expect(worker).not.toContain(legacy);
+    expect(readFileSync("vox_eval_sondad/Dockerfile", "utf8")).not.toContain("profiles");
+    for (const file of ["scripts/vox-manager.sh"]) {
+      expect(readFileSync(file, "utf8"), file).not.toMatch(/vox_naturalness|Sonda profile|SONDA_PROFILES_DIR/);
+    }
   });
 });

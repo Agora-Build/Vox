@@ -1,6 +1,8 @@
 import { describe, expect, it } from "vitest";
-import { jobDetailRefetchInterval, POST_COMPLETION_POLL_MS, voiceStatusText } from "../client/src/lib/post-eval-status";
-import type { VoiceNaturalness } from "../shared/voice-naturalness";
+import { jobDetailRefetchInterval, POST_COMPLETION_POLL_MS, scorerText, voiceStatusText } from "../client/src/lib/post-eval-status";
+import type { VoiceNaturalness, VoiceScorer } from "../shared/voice-naturalness";
+
+const scorer: VoiceScorer = { id: "sonda-utmos-batch-v1", schemaVersion: "1.0", model: "UTMOS22 Strong", device: "cuda" };
 
 const now = Date.parse("2026-12-12T12:00:00Z");
 const minutesAgo = (minutes: number) => new Date(now - minutes * 60_000).toISOString();
@@ -50,7 +52,15 @@ describe("voice scoring status text", () => {
     expect(voiceStatusText({ status: "queued", fleet: "offline", result: null })).toBe("Queued; no Post-Eval worker is online right now");
     expect(voiceStatusText({ status: "queued", fleet: "online", result: null })).toBe("Queued for scoring");
     expect(voiceStatusText({ status: "failed", result: null })).toBe("Scoring failed after repeated attempts");
-    expect(voiceStatusText({ status: "completed", result: { score: 7.5, ratedTurns: 2, eligibleTurns: 3, profileVersion: "1", recordings: [] } }))
+    expect(voiceStatusText({ status: "completed", result: { score: 7.5, ratedTurns: 2, eligibleTurns: 3, scorer, recordings: [] } }))
       .toBe("2 of 3 agent turns rated by UTMOS");
+  });
+
+  it("names the scorer beneath a score, quietly, and nothing for results stored before it was recorded", () => {
+    expect(scorerText(scorer)).toBe("UTMOS22 Strong · sonda-utmos-batch-v1 · CUDA");
+    expect(scorerText({ ...scorer, device: "cpu" })).toBe("UTMOS22 Strong · sonda-utmos-batch-v1 · CPU");
+    expect(scorerText({ ...scorer, device: "mixed" })).toBe("UTMOS22 Strong · sonda-utmos-batch-v1 · CUDA and CPU");
+    expect(scorerText({ ...scorer, device: null })).toBe("UTMOS22 Strong · sonda-utmos-batch-v1");
+    expect(scorerText(undefined)).toBeNull();
   });
 });

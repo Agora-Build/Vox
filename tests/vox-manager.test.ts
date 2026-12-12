@@ -429,10 +429,19 @@ describe("naturalness scorer deployment", () => {
     mockDeployment("vox-eval-sondad");
     const digest = `sha256:${"a".repeat(64)}`;
     const file = path.join(dir, "scorer config.env");
-    fs.writeFileSync(file, `VOX_SONDAD_TOKEN=${token}\nVOX_SONDAD_NETWORK=private-sonda\nVOX_SONDAD_VERSION=${digest}\n`, { mode: 0o600 });
+    fs.writeFileSync(file, `VOX_SONDAD_TOKEN=${token}\nVOX_SONDAD_NETWORK=private-sonda\nVOX_SONDAD_VERSION=${digest}\n`
+      + `SONDA_VERSION=ghcr.io/agora-build/sonda@${digest}\n`, { mode: 0o600 });
     const result = run(["vox_eval_sondad", "--env", file]);
     expect(result.status).toBe(0);
     expect(result.calls).toContain(`--network private-sonda --env-file ${file} ghcr.io/agora-build/vox-eval-sondad@${digest}`);
+  });
+
+  it("rejects a SONDA_VERSION that is not an image reference or version before accessing Docker", () => {
+    writeEnv(`VOX_SONDAD_TOKEN=${token}\nSONDA_VERSION=latest cuda\n`);
+    const result = run(["vox_eval_sondad"]);
+    expect(result.status).toBe(1);
+    expect(result.out).toContain("SONDA_VERSION must be an image reference, tag or version");
+    expect(result.calls).toBe("");
   });
 
   it("rejects a group-readable scorer env file before accessing Docker", () => {
