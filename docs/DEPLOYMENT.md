@@ -532,8 +532,13 @@ runs UTMOS on the CPU.
 bucket when configured, otherwise the system bucket). Following the owner's
 decision of 2026-12-12, recordings from all completed eval jobs (never an
 analysis), private and organization jobs included, go to the Vox-managed
-Post-Eval workers and on to their Sonda, while at least one worker is enabled
-and the result has aeval turn evidence with an agent channel. A worker with a
+Post-Eval workers and on to their Sonda when the result has aeval turn
+evidence with an agent channel. Core queues such a result whenever Post-Eval
+is set up, meaning at least one worker still holds a token, enabled or
+disabled: with every worker disabled, or the only one's token being replaced,
+the job waits in the queue and Job Details says no Post-Eval worker is enabled
+to score it. An instance that never created a worker, or revoked every worker,
+queues nothing. A worker with a
 current lease downloads each recording through Core
 (`/api/vox-eval-sondad/jobs/:id/recordings/:index`; Core streams it from
 storage and the worker checks its size and SHA-256 against aeval's evidence),
