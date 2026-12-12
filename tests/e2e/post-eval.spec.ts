@@ -65,6 +65,9 @@ test("a job whose scoring claim stopped renewing reads as queued, not in progres
   }
 });
 
+// Retry failed requeues EVERY failed voice job in the database, not only this
+// test's: that is the action's meaning. Acceptable on the dev DB this spec runs
+// against; the Vitest suites that exercise the route use isolated databases.
 test("an admin requeues failed scoring jobs from the Post-Eval page", async ({ page }) => {
   test.skip(!process.env.DATABASE_URL, "needs the dev DB");
   test.setTimeout(60_000);

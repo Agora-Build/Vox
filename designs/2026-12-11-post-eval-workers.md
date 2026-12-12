@@ -47,11 +47,14 @@ enabled again.
 A worker checks Sonda before it claims, so an outage leaves the queue alone.
 After a claim, the worker separates infrastructure failures from failures of
 the job. Sonda unreachable, overloaded or timing out, artifact storage
-unavailable, or the worker shutting down: it releases the lease with a
-validated reason, and Core requeues the job after a short delay without
-spending an attempt. A missing or changed recording, invalid input, or an
-unusable score: it reports a failure with a validated reason, which counts
-toward the job's three attempts, as does a lease that expires. An expired
+unavailable, Core not taking the scores after one retry, or the worker
+shutting down: it releases the lease with a validated reason, and Core
+requeues the job after a short delay without spending an attempt; the worker
+then takes the next job after its normal idle delay, without backing off. A
+missing or changed recording, the owner's own storage refusing it, invalid
+input, a container outside the accepted audio formats, or an unusable score:
+it reports a failure with a validated reason, which counts toward the job's
+three attempts, as does a lease that expires. An expired
 lease reads as queued or failed, never as in progress. Admins can requeue
 every failed job with a fresh budget (**Retry failed**), independent of any
 worker.
