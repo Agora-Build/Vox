@@ -16,6 +16,29 @@ const turn = z.object({
 export const VOICE_AUDIO_LIMIT = 256 * 1024 * 1024;
 /** Scoring attempts a job may consume before it is marked failed. */
 export const VOICE_MAX_ATTEMPTS = 3;
+/**
+ * The most recordings one scoring job may carry. The eval agent that claimed
+ * the job (possibly a third-party Shared agent) supplies the
+ * `recording_analysis` they come from, so the queue bounds it rather than
+ * leaving it to the 50 MB request limit. aeval writes one recording per run,
+ * and the daemon runs one file per (case_id, chunk_id) group of at most
+ * CHUNK_SIZE (5) samples by default: the whole built-in turn_taking corpus
+ * (320 clips in 11 cases) is about 64 recordings, a phone job one. 200 also
+ * keeps a job within the worker's one-hour job limit (at least one download
+ * and one Sonda batch per recording, about 18 s each). A result over the
+ * limit is not queued (logged); the eval result itself is unaffected.
+ */
+export const VOICE_MAX_RECORDINGS = 200;
+/**
+ * The most agent turns one recording may carry, under the same rule. A turn
+ * is about one sample (an interrupt case can add one), so a chunked web run
+ * has 5–15 and a phone call holding a whole eval set one per sample (at most
+ * about 320 for the built-in corpus). VOICE_AUDIO_LIMIT bounds a recording to
+ * about 23 minutes of aeval's 48 kHz 16-bit stereo, where 1,000 turns would
+ * be one every 1.4 s. Sonda's per-request limits (300 s, 512 windows) don't
+ * bound it: the worker splits a recording across batches.
+ */
+export const VOICE_MAX_TURNS = 1000;
 
 export const voiceInputsSchema = z.array(z.object({
   name: z.string().max(512),
@@ -23,8 +46,8 @@ export const voiceInputsSchema = z.array(z.object({
   size: z.number().int().positive().max(VOICE_AUDIO_LIMIT),
   recordingId: z.string().regex(/^sha256:[a-f0-9]{64}$/),
   agentChannel: z.number().int().min(0).max(1),
-  turns: z.array(turn).min(1),
-})).min(1);
+  turns: z.array(turn).min(1).max(VOICE_MAX_TURNS),
+})).min(1).max(VOICE_MAX_RECORDINGS);
 
 export type VoiceInputs = z.infer<typeof voiceInputsSchema>;
 type VoiceTurn = VoiceInputs[number]["turns"][number];

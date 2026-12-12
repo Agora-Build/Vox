@@ -7,8 +7,8 @@ import { z } from "zod";
 import { recordingAnalyses } from "@shared/recording-analysis";
 import {
   agentSpeechSeconds, voiceCompletionSchema, voiceFailureSchema, voiceInputsSchema, voiceReleaseSchema,
-  VOICE_AUDIO_LIMIT, VOICE_MAX_ATTEMPTS, VOICE_MAX_RELEASES, VOICE_RELEASE_DELAY_MAX_SECONDS, VOICE_RELEASE_DELAY_SECONDS,
-  type VoiceInputs, type VoiceNaturalness,
+  VOICE_AUDIO_LIMIT, VOICE_MAX_ATTEMPTS, VOICE_MAX_RECORDINGS, VOICE_MAX_RELEASES, VOICE_MAX_TURNS,
+  VOICE_RELEASE_DELAY_MAX_SECONDS, VOICE_RELEASE_DELAY_SECONDS, type VoiceInputs, type VoiceNaturalness,
 } from "@shared/voice-naturalness";
 import { previewArtifact } from "./artifact-preview";
 import { artifactStorageFailure, getArtifactObjectStream } from "./s3";
@@ -45,9 +45,20 @@ const MAX_ATTEMPTS = VOICE_MAX_ATTEMPTS;
 /** A per-job failure waits this long before another attempt. */
 const RETRY_DELAY_SECONDS = 30;
 
+/** A result whose recording evidence is over VOICE_MAX_RECORDINGS or VOICE_MAX_TURNS. */
+export class VoiceInputsLimitError extends Error {
+  name = "VoiceInputsLimitError";
+}
+
+/**
+ * The scoring inputs for a result's recordings. Throws VoiceInputsLimitError
+ * when there are more than VOICE_MAX_RECORDINGS of them, or one has more than
+ * VOICE_MAX_TURNS agent turns: the whole result is then not scored, never a
+ * silently trimmed part of it.
+ */
 export function voiceInputs(jobId: number, rawData: unknown, files: unknown): VoiceInputs {
   if (!Array.isArray(files)) return [];
-  return recordingAnalyses(rawData).flatMap((recording) => {
+  const inputs = recordingAnalyses(rawData).flatMap((recording) => {
     const file = files.find((item) => item?.name === recording.file);
     const artifact = previewArtifact(jobId, file);
     if (!artifact?.contentType?.startsWith("audio/") || recording.agentChannel === undefined || recording.captureValid === false) return [];
@@ -60,19 +71,28 @@ export function voiceInputs(jobId: number, rawData: unknown, files: unknown): Vo
         spans: turn.agentSpans.map((span) => ({ startS: span.start_s, endS: span.end_s })),
       }];
     });
+    if (turns.length > VOICE_MAX_TURNS) {
+      throw new VoiceInputsLimitError(`a recording has ${turns.length} agent turns (at most ${VOICE_MAX_TURNS})`);
+    }
     const parsed = voiceInputsSchema.element.safeParse({
       name: recording.file, key: artifact.key, size: file.size,
       recordingId: recording.recordingId, agentChannel: recording.agentChannel, turns,
     });
     return parsed.success ? [parsed.data] : [];
   });
+  if (inputs.length > VOICE_MAX_RECORDINGS) {
+    throw new VoiceInputsLimitError(`${inputs.length} recordings (at most ${VOICE_MAX_RECORDINGS})`);
+  }
+  return inputs;
 }
 
 /**
  * What an artifact upload queues for scoring: only a completed eval job (never
  * an analysis, which uploads no artifacts) with an owner, and only for the
  * result row that existed before the upload — a synthetic row made for a
- * failed job carries no recording evidence.
+ * failed job carries no recording evidence. Evidence over the queue's limits
+ * (VOICE_MAX_RECORDINGS, VOICE_MAX_TURNS) queues nothing and is logged; the
+ * upload itself still succeeds.
  */
 export function voiceQueueRequest(
   job: { id: number; status: string; kind?: string | null; createdBy: number | null },
@@ -80,7 +100,13 @@ export function voiceQueueRequest(
   files: unknown,
 ): { resultId: number; inputs: VoiceInputs } | undefined {
   if (job.status !== "completed" || job.kind === "analyze" || job.createdBy == null || !result) return undefined;
-  return { resultId: result.id, inputs: voiceInputs(job.id, result.rawData, files) };
+  try {
+    return { resultId: result.id, inputs: voiceInputs(job.id, result.rawData, files) };
+  } catch (error) {
+    if (!(error instanceof VoiceInputsLimitError)) throw error;
+    console.warn(`[post-eval] Result ${result.id} not queued for scoring: ${error.message}`);
+    return undefined;
+  }
 }
 
 /**

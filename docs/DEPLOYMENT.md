@@ -538,7 +538,12 @@ is set up, meaning at least one worker still holds a token, enabled or
 disabled: with every worker disabled, or the only one's token being replaced,
 the job waits in the queue and Job Details says no Post-Eval worker is enabled
 to score it. An instance that never created a worker, or revoked every worker,
-queues nothing. A worker with a
+queues nothing. The eval agent that ran the job supplies the turn evidence, so
+Core does not queue a result with more than 200 recordings, or with a
+recording of more than 1,000 agent turns (Core logs `[post-eval] Result N not
+queued for scoring: ...`). Both limits are far beyond what aeval writes (one
+recording per run of about five samples, about one turn per sample), and the
+eval result itself is stored as usual. A worker with a
 current lease downloads each recording through Core
 (`/api/vox-eval-sondad/jobs/:id/recordings/:index`; Core streams it from
 storage and the worker checks its size and SHA-256 against aeval's evidence),
