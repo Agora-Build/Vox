@@ -368,14 +368,16 @@ export function registerVoiceNaturalnessRoutes(app: Express) {
           // VOICE_MAX_RELEASES-th fails the job instead (#306). The job waits
           // VOICE_RELEASE_DELAY_SECONDS doubled per earlier release (the old
           // `releases` here), at most VOICE_RELEASE_DELAY_MAX_SECONDS — about
-          // 14 hours of continuous failure to reach the cap. The exponent is
-          // clamped only so power() can't overflow if the cap is ever raised.
+          // 14 hours of continuous failure to reach the cap; a job failed at
+          // the cap keeps its available_at. The exponent is clamped only so
+          // power() can't overflow if the cap is ever raised.
           const { rows: [released] } = await client.query<{ status: string; releases: number }>(`
             UPDATE eval_voice_jobs SET worker_id = NULL, lease_id = NULL, lease_until = NULL,
               status = CASE WHEN releases + 1 >= $5 THEN 'failed' ELSE 'queued' END,
               releases = releases + 1, last_release_reason = $4, last_released_at = now(),
               attempts = GREATEST(attempts - 1, 0),
-              available_at = now() + LEAST($3 * power(2, LEAST(releases, 30)), $6) * interval '1 second'
+              available_at = CASE WHEN releases + 1 >= $5 THEN available_at
+                ELSE now() + LEAST($3 * power(2, LEAST(releases, 30)), $6) * interval '1 second' END
             WHERE eval_result_id = $1 AND lease_id = $2 AND status = 'running' AND lease_until > now()
             RETURNING status, releases
           `, [claim.id, claim.lease, VOICE_RELEASE_DELAY_SECONDS, release.data.reason, VOICE_MAX_RELEASES, VOICE_RELEASE_DELAY_MAX_SECONDS]);
@@ -392,14 +394,17 @@ export function registerVoiceNaturalnessRoutes(app: Express) {
         if (!failure.success && !result) return 400;
         const failed = failure.success;
         // A completed score clears the release count (and with it the
-        // release backoff); a per-job failure keeps it.
+        // release backoff); a per-job failure keeps it. Only a job going back
+        // to the queue waits RETRY_DELAY_SECONDS; a completed or failed row
+        // keeps its available_at.
         const updated = await client.query(`
           UPDATE eval_voice_jobs SET worker_id = NULL, lease_id = NULL, lease_until = NULL,
             status = CASE WHEN NOT $3 THEN 'completed' WHEN attempts >= $4 THEN 'failed' ELSE 'queued' END,
             releases = CASE WHEN $3 THEN releases ELSE 0 END,
             last_release_reason = CASE WHEN $3 THEN last_release_reason END,
             last_released_at = CASE WHEN $3 THEN last_released_at END,
-            available_at = now() + $6 * interval '1 second', result = $5::jsonb
+            available_at = CASE WHEN $3 AND attempts < $4 THEN now() + $6 * interval '1 second' ELSE available_at END,
+            result = $5::jsonb
           WHERE eval_result_id = $1 AND lease_id = $2 AND status = 'running' AND lease_until > now()
         `, [claim.id, claim.lease, failed, MAX_ATTEMPTS, result && !failed ? JSON.stringify(result) : null, RETRY_DELAY_SECONDS]);
         if (updated.rowCount && failed) {
