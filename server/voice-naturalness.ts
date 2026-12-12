@@ -178,7 +178,11 @@ async function withWorker<T>(
   req: Request, res: Response, run: (client: PoolClient, workerId: number) => Promise<T>,
 ): Promise<T | undefined> {
   const token = /^Bearer (pe_[a-f0-9]{64})$/.exec(req.get("Authorization") ?? "")?.[1];
-  if (!token) {
+  const tokenHash = token && hashToken(token);
+  // An unknown, disabled or revoked token is refused after one plain query,
+  // whose connection pg returns at once: it never holds a pooled connection
+  // or opens a transaction.
+  if (!tokenHash || !(await pool.query("SELECT 1 FROM post_eval_workers WHERE token_hash = $1 AND enabled", [tokenHash])).rowCount) {
     res.sendStatus(401);
     return;
   }
@@ -186,10 +190,11 @@ async function withWorker<T>(
   try {
     await client.query("BEGIN");
     // Lock the worker before the job so issuing a claim and rotating a token
-    // cannot cross. Simultaneous claims with one token also serialize here.
+    // cannot cross. Simultaneous claims with one token also serialize here,
+    // and a token rotated or revoked since the check above is refused.
     const { rows: [worker] } = await client.query<{ id: number }>(
       "SELECT id FROM post_eval_workers WHERE token_hash = $1 AND enabled FOR UPDATE",
-      [hashToken(token)],
+      [tokenHash],
     );
     if (!worker) {
       await client.query("ROLLBACK");
