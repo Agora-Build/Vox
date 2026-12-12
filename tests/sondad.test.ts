@@ -630,7 +630,7 @@ describe("batch planning and scoring rules", () => {
     const worker = readFileSync("vox_eval_sondad/sondad.mjs", "utf8");
     for (const legacy of ["/v1/profiles", "/v1/evaluations", "vox_naturalness", "profileVersion"]) expect(worker).not.toContain(legacy);
     expect(readFileSync("vox_eval_sondad/Dockerfile", "utf8")).not.toContain("profiles");
-    for (const file of ["scripts/vox-manager.sh"]) {
+    for (const file of ["docs/DEPLOYMENT.md", "README.md", "CLAUDE.md", "scripts/vox-manager.sh"]) {
       expect(readFileSync(file, "utf8"), file).not.toMatch(/vox_naturalness|Sonda profile|SONDA_PROFILES_DIR/);
     }
   });

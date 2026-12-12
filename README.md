@@ -102,6 +102,15 @@ notification audience groups are separate from organizations.
 - **Naturalness** - Quality and fluency of AI responses (0-5.0 score) - *Higher is better*
 - **Noise Reduction** - Effectiveness at filtering background noise (%) - *Higher is better*
 
+Network Resilience, Naturalness and Noise Reduction are not measured yet and show as N/A.
+
+**Agent Voice Naturalness** is a separate Post-Eval score out of 10, shown in Job
+Details. A Vox-managed `vox-eval-sondad` worker on a GPU host sends the agent
+channel of each completed job's recording, with aeval's per-turn speech spans,
+to Sonda's batch UTMOS endpoint (`POST /v1/acoustics/utmos/batch`) and reports
+per-turn scores; Core stores them with the recording score and the scorer that
+produced them. See [Agent Voice Naturalness](docs/DEPLOYMENT.md#agent-voice-naturalness).
+
 ---
 
 ## Supported Providers
@@ -590,7 +599,7 @@ Vox/
 ├── plugins/             # Optional organizations, credits, payments, notifications, OAuth, and shared agents
 ├── packages/            # Plugin SDK
 ├── vox_eval_agentd/     # Eval agent daemon, plus the auth-session and REST broker images
-├── vox_eval_sondad/     # Post-Eval worker: agent voice naturalness via Sonda (vox-eval-sondad image)
+├── vox_eval_sondad/     # Post-Eval worker: agent voice naturalness via Sonda's batch UTMOS endpoint (vox-eval-sondad image)
 ├── vox_rest_broker/     # REST broker
 ├── vox_clash_runner/    # Clash match runner
 ├── migrations/          # SQL migrations

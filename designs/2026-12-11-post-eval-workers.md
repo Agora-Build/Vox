@@ -61,11 +61,70 @@ worker.
 Recordings stay in the job creator's artifact storage. The worker downloads
 each recording through Core with its lease, checks it against aeval's
 evidence, and sends the agent's speech to its Sonda. Core stores only the
-scores. Recordings of every eligible job go to the Vox-managed fleet; a
-per-user opt-out awaits an owner decision.
+scores. Recordings of every eligible job go to the Vox-managed fleet; the
+owner decided on 2026-12-12 to include private and organization jobs, and to
+revisit an opt-out when users can add their own private workers (#305). See
+the update below.
 
 ## Future worker scopes
 
 Premium+ personal workers can extend this registry with owner-scoped tokens
 and explicit selection for the owner's jobs. Shared routing and payment
 require a separate design for consent, worker eligibility, and settlement.
+
+## Update 2026-12-12: batch scoring through Sonda
+
+The worker no longer submits one Sonda evaluation per turn under a
+`vox_naturalness` profile. It calls Sonda's synchronous batch endpoint,
+`POST /v1/acoustics/utmos/batch`, once per recording; the profile and the
+per-turn path are removed. Batch scores differ from per-turn scores (no VAD
+re-segmentation, one mean/P10 blend per turn), so they are stored with a new
+scorer, `sonda-utmos-batch-v1`.
+
+```mermaid
+flowchart LR
+    Claim["Worker claims a job"] --> Download["Download the recording through Core"]
+    Download --> Extract["Extract the agent channel, 16 kHz mono"]
+    Extract --> Plan["Plan batches: clamp and merge spans, chunk past 300 s or 512 windows"]
+    Plan --> Batch["POST /v1/acoustics/utmos/batch per chunk"]
+    Batch --> Map["Map results by turn id; 0-100 to 0-10; combine split turns"]
+    Map --> Report["Report scores and scorer to Core"]
+```
+
+- **Request.** Only the agent channel is uploaded (`agent_channel: 0`). Turns
+  are identified by their index in the job, within Sonda's 128-byte limit. Each
+  turn carries aeval's agent speech spans, clamped to the recording, merged
+  where they touch or overlap, and dropped when empty; a turn with no span left
+  scores null without being sent.
+- **Long recordings.** Sonda accepts at most 300 s and 512 acoustic windows per
+  request. The worker cuts longer recordings at a turn boundary when one fits,
+  else between two spans of a turn, else through a span; a split turn's spans
+  are re-based to each chunk, and its chunk scores are weighted by the seconds
+  of speech sent in each.
+- **Results.** Read by turn ID, never by position. `naturalness_score` 0–100
+  becomes 0–10. No speech, a missing turn or an invalid score is null, never a
+  default. Core's recording score weights rated turns by their merged speech
+  spans.
+- **Scorer.** Each result records `sonda-utmos-batch-v1`, Sonda's response
+  schema and model, the device Sonda reported, and the deployment's
+  `SONDA_VERSION` when set. Job Details shows it beneath the score. Core accepts
+  only known scorer IDs.
+- **Readiness and failures.** Before each claim the worker reads `/health`; at
+  startup and after a Sonda failure it also checks the batch route and scores a
+  one-second probe, since `/health` stays green when the model cannot load.
+  Busy (503), other 5xx, timeouts, connection errors, a missing batch route and
+  an unexpected response contract release the job without spending an attempt.
+  Sonda refusing a batch's input (422/400) counts against the job, with Sonda's
+  reason in the worker log. The request timeout is 60 s plus 1 s per second of
+  speech, at most 6 minutes.
+- **Data flow** (owner decision 2026-12-12). Recordings from all completed
+  jobs, private and organization included, go to the Vox-managed workers and
+  on to their Sonda; only the agent channel leaves the worker. Revisit an
+  opt-out when users can add their own private workers (#305).
+- **Operations.** Sonda needs a CUDA 12.8 host with `--gpus all --pid=host` and
+  at least 5 GiB free on GPU 0, or UTMOS silently runs on the CPU. Its image
+  targets compute capability 8.6 (RTX 3090; the RTX 5090 is unverified). Its
+  API has no authentication, so it stays on loopback or the private network it
+  shares with the worker. `utmos.pt` is obtained separately. `vox-manager.sh`
+  deploys only the worker. The GPU-host checklist is in
+  `docs/DEPLOYMENT.md#verify-on-the-gpu-host`.
