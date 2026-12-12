@@ -814,8 +814,9 @@ export async function work({ vox, sonda, auth, claim, stop, sondaVersion, log = 
 
 /**
  * One turn of the loop: claim only when Sonda is ready, score what was
- * claimed, and return how long to wait before the next turn. Sonda outages,
- * claim errors and released jobs back off exponentially up to five minutes.
+ * claimed, and return how long to wait before the next turn. Sonda outages
+ * and claim errors back off exponentially up to five minutes; a released job
+ * waits only the idle delay, so it never slows the jobs behind it.
  * Sonda's batch route and model are verified with a probe at startup and
  * again after Sonda was unavailable (`state.sondaVerified`); before other
  * claims only its `/health` is read.
@@ -867,8 +868,12 @@ export async function poll({ vox, sonda, auth, stop, state, log = console.error,
   }
   const { outcome, reason } = await work({ vox, sonda, auth, claim, stop, log, ...options });
   if (outcome === "released") {
+    // A fixed pause, never the global backoff: Core holds the released job
+    // back itself, so other jobs in the queue are taken at the normal pace.
+    // A Sonda outage is caught by the readiness check (and its backoff)
+    // before the next claim.
     if (reason === "scorer-unavailable") state.sondaVerified = false;
-    return backoff();
+    return IDLE_DELAY_MS;
   }
   state.failures = 0;
   return 0;
