@@ -3,7 +3,7 @@ import { execFile } from "node:child_process";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
 import { existsSync, readFileSync } from "node:fs";
-import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
@@ -463,6 +463,54 @@ describe("Core and Sonda over HTTP", () => {
       expect(logs.join("\n")).toContain(`HTTP ${code}: ${detail}`);
     }
   });
+
+  it("decodes recordings only in the containers Core queues, refusing any other FFmpeg demuxer", async () => {
+    // Real FFmpeg: the recording containers previewArtifact accepts decode; other containers, and
+    // playlists that would open other files, are refused before anything reaches Sonda.
+    const dir = await mkdtemp(join(tmpdir(), "sondad-containers-"));
+    try {
+      const source = join(dir, "source.wav");
+      await writeFile(source, stereoWav(4, 48_000));
+      const encode = async (name: string, ...args: string[]) => {
+        await promisify(execFile)("ffmpeg", ["-nostdin", "-v", "error", "-y", "-i", source, ...args, join(dir, name)]);
+        return readFile(join(dir, name));
+      };
+      const allowed: Array<[string, Buffer]> = [
+        ["wav", await readFile(source)],
+        ["flac", await encode("a.flac", "-c:a", "flac")],
+        ["mp3", await encode("a.mp3", "-c:a", "libmp3lame")],
+        ["ogg (Vorbis)", await encode("a.ogg", "-c:a", "libvorbis")],
+        ["ogg (Opus)", await encode("b.ogg", "-c:a", "libopus")],
+        ["m4a", await encode("a.m4a", "-c:a", "aac")],
+        ["mp4", await encode("a.mp4", "-c:a", "aac")],
+        ["webm", await encode("a.webm", "-c:a", "libopus")],
+        ["aac (ADTS)", await encode("a.aac", "-c:a", "aac")],
+      ];
+      for (const [label, recording] of allowed) {
+        sonda.calls.length = 0;
+        core.calls.length = 0;
+        serveBatches(() => ({ body: sondaReport({ 0: okTurn(70) }) }));
+        expect(await runBatch(recording, [[[1, 2]]]), label).toEqual({ outcome: "completed" });
+        expect((await received(batchCalls()[0])).peak, label).toBeGreaterThan(4000); // the agent channel's tone
+      }
+      const refused: Array<[string, Buffer]> = [
+        ["avi", await encode("a.avi", "-c:a", "pcm_s16le")],
+        ["caf", await encode("a.caf", "-c:a", "pcm_s16le")],
+        ["nut", await encode("a.nut", "-c:a", "pcm_s16le")],
+        ["ffconcat playlist", Buffer.from(`ffconcat version 1.0\nfile '${source}'\n`)],
+      ];
+      for (const [label, recording] of refused) {
+        sonda.calls.length = 0;
+        core.calls.length = 0;
+        logs.length = 0;
+        expect(await runBatch(recording, [[[1, 2]]]), label).toEqual({ outcome: "failed", reason: "audio-unreadable" });
+        expect(batchCalls(), label).toEqual([]);
+        expect(logs.join("\n"), label).toContain("not on whitelist");
+      }
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  }, 60_000);
 
   it("verifies Sonda with a probe batch only at startup and after an outage, reading /health before every claim", async () => {
     sonda.routes.set("GET /health", (_req, res) => { res.end('{"status":"ok","service":"sonda"}'); });
