@@ -49,10 +49,10 @@ d("artifact upload queues agent voice naturalness scoring", () => {
     )).rows[0].id as number : undefined;
     return { jobId: row.id as number, resultId };
   }
-  const upload = (jobId: number) => request(app).post(`/api/eval-agent/jobs/${jobId}/artifacts`)
+  const upload = (jobId: number, size = 4096) => request(app).post(`/api/eval-agent/jobs/${jobId}/artifacts`)
     .set("Authorization", `Bearer ${token}`)
     .send({ leaseId, zipUrl: `jobs/${jobId}/artifacts.zip`, files: [
-      { name: recordingFile, url: `jobs/${jobId}/${recordingFile}`, size: 4096 },
+      { name: recordingFile, url: `jobs/${jobId}/${recordingFile}`, size },
       { name: "metrics.json", url: `jobs/${jobId}/metrics.json`, size: 10 },
     ] });
   const queued = async (resultId?: number) => (await pool.query(
@@ -110,6 +110,21 @@ d("artifact upload queues agent voice naturalness scoring", () => {
     await pool.query("UPDATE eval_voice_jobs SET status = 'completed' WHERE eval_result_id = $1", [resultId]);
     await upload(jobId).expect(200);
     expect((await queued(resultId)).status).toBe("completed");
+  });
+
+  it("replaces a waiting job's inputs on a repeated upload, and only a waiting job's", async () => {
+    const { jobId, resultId } = await job();
+    await upload(jobId).expect(200);
+    expect((await queued(resultId)).inputs[0].size).toBe(4096);
+    // The agent posts its artifacts again with a different file list: the waiting job takes it.
+    await upload(jobId, 8192).expect(200);
+    expect(await queued(resultId)).toMatchObject({ status: "queued", inputs: [{ size: 8192, key: `jobs/${jobId}/${recordingFile}` }] });
+    // A job already claimed, scored or failed keeps the inputs it was claimed with.
+    for (const status of ["running", "completed", "failed"]) {
+      await pool.query("UPDATE eval_voice_jobs SET status = $2 WHERE eval_result_id = $1", [resultId, status]);
+      await upload(jobId, 1024).expect(200);
+      expect(await queued(resultId), status).toMatchObject({ status, inputs: [{ size: 8192 }] });
+    }
   });
 
   it("queues only completed jobs", async () => {

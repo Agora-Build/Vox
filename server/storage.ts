@@ -3733,7 +3733,14 @@ export class DatabaseStorage {
         const [setUp] = await tx.select({ id: postEvalWorkers.id }).from(postEvalWorkers)
           .where(isNotNull(postEvalWorkers.tokenHash)).limit(1);
         if (setUp) {
-          await tx.insert(evalVoiceJobs).values({ evalResultId: voice.resultId, inputs: voice.inputs }).onConflictDoNothing();
+          // A repeated upload replaces the inputs of a job still waiting, so
+          // it is scored on the latest file list; a job already claimed,
+          // completed or failed keeps the inputs it was scored on.
+          await tx.insert(evalVoiceJobs).values({ evalResultId: voice.resultId, inputs: voice.inputs }).onConflictDoUpdate({
+            target: evalVoiceJobs.evalResultId,
+            set: { inputs: sql`excluded.inputs` },
+            setWhere: sql`eval_voice_jobs.status = 'queued'`,
+          });
         }
       }
     });
