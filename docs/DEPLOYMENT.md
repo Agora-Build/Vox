@@ -410,9 +410,17 @@ endpoint. `vox-manager.sh` deploys only the worker; run Sonda yourself.
 3. Obtain the model bundle. The batch endpoint needs only `utmos.pt`, a
    TorchScript export of UTMOS22 Strong. Sonda's repository does not ship it or
    say where to get it ([Sonda install notes](https://github.com/Agora-Build/Sonda#install)):
-   obtain it separately, confirm its licence, and record its SHA-256.
+   obtain it separately, confirm its licence, and record its SHA-256. Sonda's
+   image runs as uid/gid 10001, so the directory bind-mounted at `/models` and
+   the files in it must be readable by that user, for example
+   `chmod -R a+rX /srv/sonda-models` (or `chown -R 10001:10001`); otherwise the
+   probe batch fails when Sonda loads `utmos.pt`.
 4. Run Sonda (`ghcr.io/agora-build/sonda`, `latest-cuda` pinned by digest or a
-   `sha-<commit>-cuda` tag) with `--gpus all --pid=host`. Without the host PID
+   `sha-<commit>-cuda` tag) with `--gpus all --pid=host`. Sonda publishes
+   linux/amd64 images only. Its README still says to authenticate to GHCR with
+   an account that can read the package, but the package is public: anonymous
+   pulls of `latest-cuda` worked on 2026-12-12. If a pull is denied, run
+   `docker login ghcr.io` first. Without the host PID
    namespace Sonda cannot match its own process in `nvidia-smi` and falls back
    to the CPU without an error. **Sonda's API has no authentication or TLS:**
    publish it on loopback only, or put it on a private Docker network shared
@@ -435,7 +443,8 @@ start Sonda with `--network sonda-net` and no `-p`, and set
 
 Create `vox-eval-sondad.env` next to the manager, substitute the worker token, and
 set the file mode to `0600`. `SONDA_VERSION` is optional: set it to the Sonda
-image you run and the worker stores it with every score.
+image you run and the worker stores it with every score. Without it, the manager
+warns that scores won't record which Sonda produced them.
 
 ```dotenv
 VOX_SERVER=https://vox.agora.build
@@ -485,9 +494,15 @@ worker refuses to start otherwise and names the address it rejected.
   no span left is not sent and scores null.
 - Sonda accepts at most 300 s of audio and 512 acoustic windows per request.
   A longer recording is cut into chunks within both limits, at a turn boundary
-  when one fits, else between two spans of a turn, else through a span. A
-  turn split across chunks has its spans re-based to each chunk's start, and
-  its chunk scores are combined, weighted by the seconds of speech sent in each.
+  when one fits, else between two spans of a turn, else through a span. A cut
+  chunk runs from its first span to its last, so the silence up to the cut is
+  not uploaded. A turn split across chunks has its spans re-based to each
+  chunk's start, and its chunk scores are combined, weighted by the seconds of
+  speech sent in each.
+- FFmpeg reads a recording only as one of the containers Core queues for
+  scoring (WAV, FLAC, MP3, Ogg, MP4/M4A, WebM/Matroska, AAC), through
+  `-format_whitelist`. Any other container, or a playlist such as ffconcat,
+  fails the job as audio FFmpeg cannot read.
 - Results are read by turn ID, never by position (Sonda returns them in
   lexicographic key order). Sonda's `naturalness_score` (0–100) becomes 0–10.
   A turn with no speech, a turn missing from the answer, or a score that is
@@ -532,11 +547,18 @@ opt-out; revisit it when users can add their own private workers (#305).
 **Failures and retries.** A job interrupted by an outage after it was claimed
 is released back to the queue without spending an attempt: Sonda unreachable,
 busy (503), failing (other 5xx), timing out, without the batch route (404) or
-answering with another schema or model; artifact storage unavailable; or the
-worker shutting down. Failures caused by the job itself count toward its three
-attempts: a missing or changed recording, invalid input, audio FFmpeg cannot
-read, or Sonda refusing the batch's input (422 or 400; the worker logs Sonda's
-reason). So does a lease that expires because a worker stopped responding; a
+answering with another schema or model; artifact storage unavailable (5xx,
+throttling, a network error or timeout, or system storage refusing Core or
+not configured); Core not taking the scores (a network error or 5xx on the
+completion, sent once more after 2 s); or the worker shutting down. Core holds
+a released job back for 60 s; the worker takes the next job after its normal
+5 s idle delay and does not back off for a release (an outage of Sonda itself
+is caught by the readiness check, which does back off). Failures caused by the
+job itself count toward its three attempts: a missing or changed recording,
+the job owner's own bucket refusing the download (400/401/403 such as
+AccessDenied or SignatureDoesNotMatch, or an endpoint the SSRF guard refuses;
+Core answers 403), invalid input, audio FFmpeg cannot read, or Sonda refusing
+the batch's input (422 or 400; the worker logs Sonda's reason). So does a lease that expires because a worker stopped responding; a
 lease renewal is retried once before the worker gives up a job. Admins see the
 queue on **Console > Post-Eval** and can **Retry failed** to requeue every
 failed job with a fresh attempt budget, independent of any worker. Core logs
@@ -571,8 +593,9 @@ Core releases its active job so another worker can claim it.
    than 512 windows each return 422; a second batch sent while one runs
    returns 503.
 4. **Determinism.** The same request twice returns identical scores. Record
-   the difference between a CUDA run and a CPU run (`SONDA_UTMOS_DEVICE`
-   unset).
+   the difference between a CUDA run and a CPU run: restart Sonda with
+   `-e SONDA_UTMOS_DEVICE=cpu` for the CPU run. Leaving the variable unset does
+   not force the CPU, because the image sets `SONDA_UTMOS_DEVICE=auto`.
 5. **The worker.** `docker exec vox-eval-sondad node /app/sondad.mjs --check`
    succeeds, and the worker's log has no "on the CPU" warning.
 6. **End to end.** Run an EvalFlow with an agent reply and wait for artifact
