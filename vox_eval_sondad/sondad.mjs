@@ -541,7 +541,7 @@ async function errorDetail(response) {
     }
     await reader.cancel();
     const detail = JSON.parse(Buffer.concat(chunks).toString("utf8"))?.detail;
-    return typeof detail === "string" ? detail.replace(/[\u0000-\u001f\u007f]+/g, " ").slice(0, 160) : undefined;
+    return typeof detail === "string" ? detail.replace(/\p{Cc}+/gu, " ").slice(0, 160) : undefined;
   } catch {
     return undefined;
   }
