@@ -11,6 +11,7 @@ import request from "supertest";
 import { pool, storage, hashToken } from "../server/storage";
 import { registerRoutes } from "../server/routes";
 import { getVoiceNaturalness, voiceQueueRequest } from "../server/voice-naturalness";
+import { VOICE_MAX_RECORDINGS, VOICE_MAX_TURNS, voiceInputsSchema } from "../shared/voice-naturalness";
 
 /**
  * The artifact upload route (server/routes.ts) is where Core decides what the
@@ -38,21 +39,22 @@ d("artifact upload queues agent voice naturalness scoring", () => {
     }],
   };
 
-  async function job({ status = "completed", kind = "eval", result = true, siteId = null as string | null } = {}) {
+  async function job({ status = "completed", kind = "eval", result = true, siteId = null as string | null,
+    rawData = evidence as object } = {}) {
     const { rows: [row] } = await pool.query(
       "INSERT INTO eval_jobs (created_by, status, kind, eval_agent_id, site_id) VALUES ($1, $2, $3, $4, $5) RETURNING id",
       [ownerId, status, kind, agentId, siteId],
     );
     const resultId = result ? (await pool.query(
       "INSERT INTO eval_results (eval_job_id, provider_id, raw_data) VALUES ($1, $2, $3) RETURNING id",
-      [row.id, providerId, JSON.stringify(evidence)],
+      [row.id, providerId, JSON.stringify(rawData)],
     )).rows[0].id as number : undefined;
     return { jobId: row.id as number, resultId };
   }
-  const upload = (jobId: number, size = 4096) => request(app).post(`/api/eval-agent/jobs/${jobId}/artifacts`)
+  const upload = (jobId: number, size = 4096, recordings = [recordingFile]) => request(app).post(`/api/eval-agent/jobs/${jobId}/artifacts`)
     .set("Authorization", `Bearer ${token}`)
     .send({ leaseId, zipUrl: `jobs/${jobId}/artifacts.zip`, files: [
-      { name: recordingFile, url: `jobs/${jobId}/${recordingFile}`, size },
+      ...recordings.map((name) => ({ name, url: `jobs/${jobId}/${name}`, size })),
       { name: "metrics.json", url: `jobs/${jobId}/metrics.json`, size: 10 },
     ] });
   const queued = async (resultId?: number) => (await pool.query(
@@ -125,6 +127,55 @@ d("artifact upload queues agent voice naturalness scoring", () => {
       await upload(jobId, 1024).expect(200);
       expect(await queued(resultId), status).toMatchObject({ status, inputs: [{ size: 8192 }] });
     }
+  });
+
+  it("queues no scoring job for evidence over the queue's limits, and still stores the upload", async () => {
+    const turns = (count: number) => Array.from({ length: count }, (_, index) => ({
+      id: `${recordingId}:turn:${index}`, index, agentSpans: [{ start_s: index + 1, end_s: index + 1.5 }],
+    }));
+    const cases = [
+      { recordings: VOICE_MAX_RECORDINGS, turns: 1 },
+      { recordings: VOICE_MAX_RECORDINGS + 1, turns: 1,
+        reason: `${VOICE_MAX_RECORDINGS + 1} recordings (at most ${VOICE_MAX_RECORDINGS})` },
+      { recordings: 1, turns: VOICE_MAX_TURNS },
+      { recordings: 1, turns: VOICE_MAX_TURNS + 1,
+        reason: `a recording has ${VOICE_MAX_TURNS + 1} agent turns (at most ${VOICE_MAX_TURNS})` },
+    ];
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      for (const item of cases) {
+        const label = `${item.recordings} recordings of ${item.turns} turns`;
+        const files = Array.from({ length: item.recordings }, (_, index) => `recordings/part-${index}.wav`);
+        const rawData = { recording_analysis: files.map((file) => ({ file, recordingId, agentChannel: 1, turns: turns(item.turns) })) };
+        const { jobId, resultId } = await job({ rawData });
+        warn.mockClear();
+        await upload(jobId, 4096, files).expect(200);
+        // The eval result takes the upload either way; only the scoring job depends on the limits.
+        const { rows: [stored] } = await pool.query("SELECT artifact_status, artifact_url FROM eval_results WHERE id = $1", [resultId]);
+        expect(stored, label).toEqual({ artifact_status: "uploaded", artifact_url: `jobs/${jobId}/artifacts.zip` });
+        const row = await queued(resultId);
+        if (item.reason) {
+          expect(row, label).toBeUndefined();
+          expect(warn.mock.calls.flat().join("\n"), label).toContain(`[post-eval] Result ${resultId} not queued for scoring: ${item.reason}`);
+        } else {
+          expect(row?.status, label).toBe("queued");
+          expect(row.inputs, label).toHaveLength(item.recordings);
+          expect(row.inputs[0].turns, label).toHaveLength(item.turns);
+        }
+      }
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
+  it("bounds the queue's inputs schema to the same limits", () => {
+    const input = (turns: number) => ({ name: recordingFile, key: `jobs/1/${recordingFile}`, size: 3, recordingId, agentChannel: 1,
+      turns: Array.from({ length: turns }, (_, index) => ({ id: `t${index}`, startS: 1, endS: 2, spans: [{ startS: 1, endS: 2 }] })) });
+    expect(voiceInputsSchema.safeParse(Array.from({ length: VOICE_MAX_RECORDINGS }, () => input(1))).success).toBe(true);
+    expect(voiceInputsSchema.safeParse(Array.from({ length: VOICE_MAX_RECORDINGS + 1 }, () => input(1))).success).toBe(false);
+    expect(voiceInputsSchema.safeParse([input(VOICE_MAX_TURNS)]).success).toBe(true);
+    expect(voiceInputsSchema.safeParse([input(VOICE_MAX_TURNS + 1)]).success).toBe(false);
+    expect([VOICE_MAX_RECORDINGS, VOICE_MAX_TURNS]).toEqual([200, 1000]);
   });
 
   it("queues only completed jobs", async () => {
