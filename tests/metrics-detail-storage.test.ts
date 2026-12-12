@@ -7,7 +7,12 @@ import { evalResults } from "../shared/schema";
 const FROM = Date.UTC(2026, 0, 1);
 const DAY = 86400000;
 
-/** Capture real tier predicates while replacing only query execution. */
+/**
+ * Capture real tier predicates while replacing only query execution. Each
+ * `db.select` answers with the next entry of `results`, in the order the
+ * queries are built: a read may end in `.limit()` or be awaited directly (the
+ * chart-segment reads are). A query with no entry left answers `[]`.
+ */
 function captureQueries(results: unknown[][]) {
   const predicates: Array<{ sql: string; params: unknown[] }> = [];
   const limits: number[] = [];
@@ -15,6 +20,7 @@ function captureQueries(results: unknown[][]) {
   const dialect = new PgDialect();
   vi.spyOn(db, "select").mockImplementation(((selection: unknown) => {
     selections.push(selection);
+    const rows = results.shift() ?? [];
     const query: Record<string, unknown> = {};
     for (const method of ["from", "innerJoin", "leftJoin", "orderBy", "groupBy"]) query[method] = () => query;
     query.where = (predicate: Parameters<PgDialect["sqlToQuery"]>[0]) => {
@@ -23,12 +29,25 @@ function captureQueries(results: unknown[][]) {
     };
     query.limit = (limit: number) => {
       limits.push(limit);
-      return Promise.resolve(results.shift() ?? []);
+      return Promise.resolve(rows);
     };
+    query.then = (resolve: (value: unknown) => unknown, reject: (reason: unknown) => unknown) =>
+      Promise.resolve(rows).then(resolve, reject);
     return query;
   }) as typeof db.select);
   return { predicates, limits, selections };
 }
+
+// What the real reads return: eval_results.provider_id and created_at are NOT
+// NULL, a bucket's createdAt is its period start (date_trunc of created_at),
+// and the driver hands every createdAt back as a Date. The chart-segment pass
+// takes its query bounds from these timestamps.
+const PROVIDER = "agora";
+const NO_ATTEMPTS: unknown[] = []; // scheduled jobs in the rows' span
+const NO_OVERDUE: unknown[] = []; // elapsed slots of active schedules with no job
+const hourBucket = (id: number, at = FROM) =>
+  ({ id, providerId: PROVIDER, createdAt: new Date(at), responseLatencyMedian: 640 });
+const sample = (at: number) => ({ providerId: PROVIDER, group: null, createdAt: new Date(at) });
 
 afterEach(() => vi.restoreAllMocks());
 
@@ -87,10 +106,17 @@ describe("metrics detail storage", () => {
   });
 
   it("preserves raw test identity from immutable job snapshots", async () => {
-    const { selections } = captureQueries([[{ id: 9 }], [{ id: 9, evalFlowId: 7, evalFlowName: "Historic flow" }]]);
+    const createdAt = new Date(FROM + 60000);
+    const row = { id: 9, providerId: PROVIDER, createdAt, responseLatencyMedian: 640, evalFlowId: 7, evalFlowName: "Historic flow" };
+    const { predicates, selections } = captureQueries([[{ id: 9 }], [row], NO_ATTEMPTS, NO_OVERDUE]);
     const result = await storage.getMetricsDetail("community", { from: FROM, to: FROM + DAY });
     expect(result).toMatchObject({ from: FROM, to: FROM + DAY, resolution: "raw", truncated: false });
-    expect(result.metrics).toEqual([{ id: 9, evalFlowId: 7, evalFlowName: "Historic flow", transport: "web" }]);
+    // A lone measured result starts its own chart segment.
+    expect(result.metrics).toEqual([{ ...row, transport: "web", segmentStart: createdAt.getTime() }]);
+    expect(selections).toHaveLength(4);
+    // Scheduled attempts are read over the returned rows' own span.
+    expect(predicates[2].params).toContain(createdAt.toISOString());
+    expect(predicates[2].params).toContain(new Date(createdAt.getTime() + 1).toISOString());
     expect(Object.keys(selections[0] as object)).toEqual(["id"]);
     expect(selections[1]).toHaveProperty("evalFlowName");
     expect(selections[1]).not.toHaveProperty("snapshot");
@@ -98,24 +124,30 @@ describe("metrics detail storage", () => {
   });
 
   it("falls back to complete hourly buckets when raw detail exceeds the ceiling", async () => {
-    const { limits, selections } = captureQueries([Array(20001).fill({}), [{ id: 1 }]]);
+    const { limits, selections } = captureQueries([
+      Array(20001).fill({ id: 9 }), [hourBucket(1)], [sample(FROM + 90000)], NO_ATTEMPTS, NO_OVERDUE,
+    ]);
     const result = await storage.getMetricsDetail("community", { from: FROM + 60000, to: FROM + 120000 });
     expect(result).toMatchObject({ from: FROM, to: FROM + 3600000, resolution: "hour", truncated: false });
-    expect(result.metrics).toEqual([{ id: 1, transport: "web" }]);
+    // The hourly segment starts at the first raw result behind the bucket.
+    expect(result.metrics).toEqual([{ ...hourBucket(1), transport: "web", segmentStart: FROM + 90000 }]);
     expect(limits).toEqual([20001, 20001]);
     expect(Object.keys(selections[0] as object)).toEqual(["id"]);
     expect(selections[1]).not.toHaveProperty("evalFlowName");
   });
 
   it("falls back safely if new rows arrive between the density probe and raw read", async () => {
-    captureQueries([[{ id: 9 }], Array(20001).fill({ id: 9 }), [{ id: 1 }]]);
+    const raw = { id: 9, providerId: PROVIDER, createdAt: new Date(FROM + 60000), responseLatencyMedian: 640 };
+    captureQueries([[{ id: 9 }], Array(20001).fill(raw), [hourBucket(1)], [sample(FROM + 60000)], NO_ATTEMPTS, NO_OVERDUE]);
     const result = await storage.getMetricsDetail("community", { from: FROM, to: FROM + 3600000 });
     expect(result).toMatchObject({ resolution: "hour", truncated: false });
-    expect(result.metrics).toEqual([{ id: 1, transport: "web" }]);
+    expect(result.metrics).toEqual([{ ...hourBucket(1), transport: "web", segmentStart: FROM + 60000 }]);
   });
 
   it("falls back to daily buckets for an oversized hourly payload and reports any final truncation", async () => {
-    captureQueries([Array(20001).fill({}), Array(20001).fill({ id: 1 })]);
+    // Unmeasured buckets (every metric null) have no samples behind them.
+    const day = { id: 1, providerId: PROVIDER, createdAt: new Date(FROM) };
+    captureQueries([Array(20001).fill(hourBucket(1)), Array(20001).fill(day), [], NO_ATTEMPTS, NO_OVERDUE]);
     const result = await storage.getMetricsDetail("community", { from: FROM, to: FROM + 30 * DAY });
     expect(result.resolution).toBe("day");
     expect(result.truncated).toBe(true);
