@@ -590,6 +590,7 @@ Vox/
 ├── plugins/             # Optional organizations, credits, payments, notifications, OAuth, and shared agents
 ├── packages/            # Plugin SDK
 ├── vox_eval_agentd/     # Eval agent daemon, plus the auth-session and REST broker images
+├── vox_eval_sondad/     # Post-Eval worker: agent voice naturalness via Sonda (vox-eval-sondad image)
 ├── vox_rest_broker/     # REST broker
 ├── vox_clash_runner/    # Clash match runner
 ├── migrations/          # SQL migrations
