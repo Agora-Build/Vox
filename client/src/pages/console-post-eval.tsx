@@ -11,7 +11,9 @@ import { Label } from "@/components/ui/label";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { useToast } from "@/hooks/use-toast";
 import { apiRequest, queryClient } from "@/lib/queryClient";
+import { releasedOftenText } from "@/lib/post-eval-status";
 import type { ManagedPostEvalWorker, PostEvalQueue, PostEvalWorker } from "@shared/post-eval";
+import { VOICE_MAX_RELEASES } from "@shared/voice-naturalness";
 
 const fleetPath = "/api/post-eval/workers";
 const adminPath = "/api/admin/post-eval/workers";
@@ -66,6 +68,7 @@ export default function ConsolePostEval({ isAdmin, userId }: { isAdmin: boolean;
     enabled: isAdmin,
     refetchInterval: 15000,
   });
+  const released = releasedOftenText(queue.data?.releasedOften ?? null);
   const retry = useMutation({
     mutationFn: async () => (await apiRequest("POST", `${queuePath}/retry-failed`)).json() as Promise<{ requeued: number }>,
     onSuccess: ({ requeued }) => {
@@ -152,7 +155,7 @@ export default function ConsolePostEval({ isAdmin, userId }: { isAdmin: boolean;
           <CardTitle>Agent voice naturalness queue</CardTitle>
           <CardDescription>
             A job fails after three attempts that fail on its own recording. Outages of Sonda or artifact storage do not count;
-            workers return those jobs to the queue.
+            workers return those jobs to the queue, and a job returned {VOICE_MAX_RELEASES} times fails as well.
           </CardDescription>
         </div>
         <Button variant="outline" onClick={() => retry.mutate()} disabled={retry.isPending || !queue.data?.failed}>
@@ -168,6 +171,9 @@ export default function ConsolePostEval({ isAdmin, userId }: { isAdmin: boolean;
                 <dd className="text-2xl font-semibold tabular-nums" data-testid={`post-eval-queue-${key}`}>{queue.data?.[key] ?? "–"}</dd>
               </div>)}
           </dl>}
+        {!queue.isError && released && <p className="mt-4 text-sm text-amber-600 dark:text-amber-400" data-testid="post-eval-queue-released">
+          {released}
+        </p>}
       </CardContent>
     </Card>}
 

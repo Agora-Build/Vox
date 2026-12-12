@@ -109,7 +109,10 @@ Details. A Vox-managed `vox-eval-sondad` worker on a GPU host sends the agent
 channel of each completed job's recording, with aeval's per-turn speech spans,
 to Sonda's batch UTMOS endpoint (`POST /v1/acoustics/utmos/batch`) and reports
 per-turn scores; Core stores them with the recording score and the scorer that
-produced them. See [Agent Voice Naturalness](docs/DEPLOYMENT.md#agent-voice-naturalness).
+produced them. A job the worker keeps handing back because of an outage (Sonda
+or storage unavailable) fails after 20 such releases, and admins see jobs
+released repeatedly on **Console > Post-Eval**, where **Retry failed** gives
+them a fresh run (#306). See [Agent Voice Naturalness](docs/DEPLOYMENT.md#agent-voice-naturalness).
 
 ---
 

@@ -1,7 +1,7 @@
 import type { Express } from "express";
 import { z } from "zod";
 import type { ManagedPostEvalWorker, PostEvalQueue } from "@shared/post-eval";
-import { VOICE_MAX_ATTEMPTS } from "@shared/voice-naturalness";
+import { VOICE_MAX_ATTEMPTS, VOICE_RELEASE_WARNING, type VoiceReleaseReason } from "@shared/voice-naturalness";
 import { requireAdmin, requireAuth } from "./auth";
 import { generateSecureToken, hashToken, pool } from "./storage";
 
@@ -67,28 +67,38 @@ async function changeWorker(id: number, input: z.infer<typeof changeSchema>) {
 // as failed once it has none (the next claim records that), the same reading
 // as getVoiceNaturalness.
 const EXHAUSTED = "status = 'running' AND lease_until <= now() AND attempts >= $1";
+/** Queued or being scored: everything the queued and running counts cover. */
+const WAITING = "(status = 'queued' OR (status = 'running' AND (lease_until > now() OR attempts < $1)))";
 
 async function queueSummary(): Promise<PostEvalQueue> {
-  const { rows: [summary] } = await pool.query<PostEvalQueue>(`
+  const { rows: [summary] } = await pool.query<Omit<PostEvalQueue, "releasedOften"> & {
+    released_often: number; release_reason: VoiceReleaseReason | null;
+  }>(`
     SELECT
       count(*) FILTER (WHERE status = 'queued'
         OR (status = 'running' AND lease_until <= now() AND attempts < $1))::int AS queued,
       count(*) FILTER (WHERE status = 'running' AND lease_until > now())::int AS running,
-      count(*) FILTER (WHERE status = 'failed' OR (${EXHAUSTED}))::int AS failed
+      count(*) FILTER (WHERE status = 'failed' OR (${EXHAUSTED}))::int AS failed,
+      count(*) FILTER (WHERE ${WAITING} AND releases >= $2)::int AS released_often,
+      (SELECT last_release_reason FROM eval_voice_jobs WHERE ${WAITING} AND releases >= $2 AND last_release_reason IS NOT NULL
+        GROUP BY last_release_reason ORDER BY count(*) DESC, max(last_released_at) DESC LIMIT 1) AS release_reason
     FROM eval_voice_jobs
-  `, [VOICE_MAX_ATTEMPTS]);
-  return summary;
+  `, [VOICE_MAX_ATTEMPTS, VOICE_RELEASE_WARNING]);
+  const { released_often: jobs, release_reason: reason, ...counts } = summary;
+  return { ...counts, releasedOften: jobs && reason ? { jobs, reason } : null };
 }
 
 /**
- * Requeue every failed scoring job with a fresh attempt budget — the admin's
- * way back after an outage or a fixed worker, independent of any worker.
+ * Requeue every failed scoring job with a fresh attempt budget and release
+ * count — the admin's way back after an outage or a fixed worker, independent
+ * of any worker.
  */
 async function retryFailed(): Promise<number> {
   const { rowCount } = await pool.query(`
     UPDATE eval_voice_jobs
     SET status = 'queued', worker_id = NULL, lease_id = NULL, lease_until = NULL,
-        attempts = 0, available_at = now(), result = NULL
+        attempts = 0, releases = 0, last_release_reason = NULL, last_released_at = NULL,
+        available_at = now(), result = NULL
     WHERE status = 'failed' OR (${EXHAUSTED})
   `, [VOICE_MAX_ATTEMPTS]);
   return rowCount ?? 0;

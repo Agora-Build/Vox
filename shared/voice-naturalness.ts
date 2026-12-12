@@ -71,16 +71,23 @@ export const voiceCompletionSchema = z.object({
 }).strict();
 
 /**
- * A per-job failure: something about this job's recording or its scoring
- * result. It consumes one of the job's VOICE_MAX_ATTEMPTS.
+ * A per-job failure the worker reports: something about this job's recording
+ * or its scoring result. It consumes one of the job's VOICE_MAX_ATTEMPTS.
  */
-export const VOICE_FAILURE_REASONS = [
+const VOICE_WORKER_FAILURE_REASONS = [
   "invalid-input", "recording-unavailable", "recording-mismatch", "audio-unreadable",
   "scorer-rejected", "invalid-score",
 ] as const;
+/**
+ * Every reason a job can fail for: the worker's, plus Core's own
+ * `released-too-often` (VOICE_MAX_RELEASES releases), which a worker can't
+ * report.
+ */
+export const VOICE_FAILURE_REASONS = [...VOICE_WORKER_FAILURE_REASONS, "released-too-often"] as const;
+export type VoiceFailureReason = (typeof VOICE_FAILURE_REASONS)[number];
 export const voiceFailureSchema = z.object({
   failed: z.literal(true),
-  reason: z.enum(VOICE_FAILURE_REASONS).optional(),
+  reason: z.enum(VOICE_WORKER_FAILURE_REASONS).optional(),
 }).strict();
 
 /**
@@ -89,6 +96,19 @@ export const voiceFailureSchema = z.object({
  * returns to the queue without consuming an attempt.
  */
 export const VOICE_RELEASE_REASONS = ["scorer-unavailable", "storage-unavailable", "core-unavailable", "worker-stopping"] as const;
+export type VoiceReleaseReason = (typeof VOICE_RELEASE_REASONS)[number];
+/**
+ * Releases a job may take before Core fails it with `released-too-often`
+ * (#306). A release spends no attempt, so without a cap a job released on
+ * every try (storage that never serves its recording, a Sonda that fails only
+ * on it) would wait in the queue forever. Core holds each released job back
+ * 60 s, so 20 releases mean about 20 minutes of failed tries; an outage
+ * that long can fail waiting jobs this way, and Retry failed (which resets the
+ * count) brings them back.
+ */
+export const VOICE_MAX_RELEASES = 20;
+/** From this many releases a waiting job is shown to admins as repeatedly released. */
+export const VOICE_RELEASE_WARNING = 3;
 export const voiceReleaseSchema = z.object({
   released: z.literal(true),
   reason: z.enum(VOICE_RELEASE_REASONS),
@@ -104,6 +124,12 @@ export interface VoiceNaturalness {
   stalled?: boolean;
   /** Post-Eval fleet for a job still waiting: none enabled, enabled but not in contact, or in contact. */
   fleet?: "none" | "offline" | "online";
+  /**
+   * Why a failed job failed, when Core decided it: only `released-too-often`.
+   * The worker's per-job reasons are logged, not stored, and release details
+   * (counts, reasons) are for admins only (the Post-Eval queue).
+   */
+  failureReason?: Extract<VoiceFailureReason, "released-too-often">;
   result: {
     score: number | null;
     ratedTurns: number;

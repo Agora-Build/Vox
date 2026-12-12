@@ -38,7 +38,7 @@ vi.mock("../server/s3", async (original) => ({
 import { pool, storage } from "../server/storage";
 import { registerPostEvalWorkerRoutes } from "../server/post-eval-workers";
 import { exactSize, getVoiceNaturalness, registerVoiceNaturalnessRoutes, summarizeNaturalness, voiceInputs } from "../server/voice-naturalness";
-import { VOICE_AUDIO_LIMIT } from "../shared/voice-naturalness";
+import { VOICE_AUDIO_LIMIT, VOICE_MAX_RELEASES, VOICE_RELEASE_WARNING } from "../shared/voice-naturalness";
 
 describe.skipIf(!process.env.DATABASE_URL)("voice naturalness queue", () => {
   let base: string;
@@ -257,6 +257,9 @@ describe.skipIf(!process.env.DATABASE_URL)("voice naturalness queue", () => {
       method: "POST", headers: { ...headers, "X-Vox-Voice-Lease": claim.lease, "Content-Type": "application/json" },
       body: JSON.stringify(body),
     });
+  const releases = async (id: number) => (await pool.query(
+    "SELECT releases, last_release_reason, last_released_at > now() - interval '1 minute' AS recent FROM eval_voice_jobs WHERE eval_result_id = $1",
+    [id])).rows[0];
   const row = async (id: number) => (await pool.query(
     "SELECT status, attempts, worker_id, lease_id, available_at > now() + interval '45 seconds' AS backed_off FROM eval_voice_jobs WHERE eval_result_id = $1",
     [id])).rows[0];
@@ -294,13 +297,111 @@ describe.skipIf(!process.env.DATABASE_URL)("voice naturalness queue", () => {
     expect(await getVoiceNaturalness(id)).toMatchObject({ status: "queued", stalled: false, fleet: "online" });
     // The lease is gone: the release cannot be replayed.
     expect((await report(claim, worker.auth, { released: true, reason: "scorer-unavailable" })).status).toBe(409);
-    // Repeated outages never fail the job, whichever service was down.
+    // Repeated outages spend no attempt, whichever service was down (below VOICE_MAX_RELEASES).
     for (const reason of ["storage-unavailable", "core-unavailable", "worker-stopping", "storage-unavailable", "core-unavailable"]) {
       await pool.query("UPDATE eval_voice_jobs SET available_at = now() WHERE eval_result_id = $1", [id]);
       const again = (await claimAs(worker.auth))!;
       expect((await report(again, worker.auth, { released: true, reason })).status, reason).toBe(204);
     }
     expect(await row(id)).toMatchObject({ status: "queued", attempts: 0 });
+    expect(await releases(id)).toMatchObject({ releases: 6, last_release_reason: "core-unavailable" });
+  });
+
+  it("counts each release with its reason, fails the job at the release cap, and Retry failed starts it afresh", async () => {
+    const worker = await liveWorker();
+    const id = await seedJob();
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const releaseAs = async (reason: string) => {
+      await pool.query("UPDATE eval_voice_jobs SET available_at = now() WHERE eval_result_id = $1", [id]);
+      const claim = (await claimAs(worker.auth))!;
+      expect(claim.id).toBe(id);
+      expect((await report(claim, worker.auth, { released: true, reason })).status).toBe(204);
+    };
+    try {
+      expect(await releases(id)).toEqual({ releases: 0, last_release_reason: null, recent: null });
+      await releaseAs("storage-unavailable");
+      expect(await releases(id)).toEqual({ releases: 1, last_release_reason: "storage-unavailable", recent: true });
+      expect(await row(id)).toMatchObject({ status: "queued", attempts: 0, backed_off: true });
+
+      // One short of the cap the job still goes back to the queue.
+      await pool.query("UPDATE eval_voice_jobs SET releases = $2, last_released_at = now() - interval '1 hour' WHERE eval_result_id = $1",
+        [id, VOICE_MAX_RELEASES - 2]);
+      await releaseAs("scorer-unavailable");
+      expect(await releases(id)).toEqual({ releases: VOICE_MAX_RELEASES - 1, last_release_reason: "scorer-unavailable", recent: true });
+      expect(await getVoiceNaturalness(id)).toMatchObject({ status: "queued" });
+
+      // The cap-th release fails it, without spending an attempt, and it is no longer claimed.
+      await releaseAs("core-unavailable");
+      expect(await releases(id)).toEqual({ releases: VOICE_MAX_RELEASES, last_release_reason: "core-unavailable", recent: true });
+      expect(await row(id)).toMatchObject({ status: "failed", attempts: 0, worker_id: null, lease_id: null });
+      expect(await getVoiceNaturalness(id)).toEqual({ status: "failed", failureReason: "released-too-often", result: null });
+      expect(warn.mock.calls.flat().join("\n")).toContain(`Result ${id} failed: released-too-often (${VOICE_MAX_RELEASES} releases)`);
+      await pool.query("UPDATE eval_voice_jobs SET available_at = now() WHERE eval_result_id = $1", [id]);
+      expect(await claimAs(worker.auth)).toBeUndefined();
+
+      const queuePath = "/api/admin/post-eval/queue";
+      expect(await (await fetch(base + queuePath, { headers: admin })).json()).toMatchObject({ failed: 1, releasedOften: null });
+      expect(await (await manage("POST", `${queuePath}/retry-failed`, admin, {})).json()).toEqual({ requeued: 1 });
+      expect(await releases(id)).toEqual({ releases: 0, last_release_reason: null, recent: null });
+      expect(await row(id)).toMatchObject({ status: "queued", attempts: 0 });
+      expect(await getVoiceNaturalness(id)).toMatchObject({ status: "queued" });
+      // A fresh run: one release no longer fails it.
+      await releaseAs("storage-unavailable");
+      expect(await row(id)).toMatchObject({ status: "queued" });
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
+  it("names only a job that failed by release as released too often", async () => {
+    const worker = await liveWorker();
+    const id = await seedJob();
+    // Released often, but short of the cap, then failed on its own recording.
+    await pool.query("UPDATE eval_voice_jobs SET releases = $2, last_release_reason = 'storage-unavailable' WHERE eval_result_id = $1",
+      [id, VOICE_MAX_RELEASES - 1]);
+    for (let attempt = 1; attempt <= 3; attempt++) {
+      await pool.query("UPDATE eval_voice_jobs SET available_at = now() WHERE eval_result_id = $1", [id]);
+      const claim = (await claimAs(worker.auth))!;
+      expect((await report(claim, worker.auth, { failed: true, reason: "audio-unreadable" })).status).toBe(204);
+    }
+    expect(await getVoiceNaturalness(id)).toEqual({ status: "failed", result: null });
+    // A worker cannot claim Core's reason for itself.
+    await pool.query(`UPDATE eval_voice_jobs SET status = 'queued', attempts = 0, releases = 0, available_at = now()
+      WHERE eval_result_id = $1`, [id]);
+    const claim = (await claimAs(worker.auth))!;
+    expect((await report(claim, worker.auth, { failed: true, reason: "released-too-often" })).status).toBe(400);
+  });
+
+  it("shows admins how many waiting jobs keep being released and why, and nobody else", async () => {
+    const worker = await liveWorker();
+    const ids: number[] = [];
+    for (let index = 0; index < 7; index++) ids.push(await seedJob()); // seedJob parks the others; states are set below
+    const set = (id: number, state: string, count: number, reason: string, minutesAgo: number) => pool.query(`
+      UPDATE eval_voice_jobs SET status = $2, releases = $3, last_release_reason = $4,
+        last_released_at = now() - $5 * interval '1 minute',
+        worker_id = CASE WHEN $2 = 'running' THEN $6::int END, lease_id = CASE WHEN $2 = 'running' THEN gen_random_uuid() END,
+        lease_until = CASE WHEN $2 = 'running' THEN now() + interval '90 seconds' END, attempts = CASE WHEN $2 = 'running' THEN 1 ELSE 0 END
+      WHERE eval_result_id = $1`, [id, state, count, reason, minutesAgo, worker.id]);
+    const summary = async () => (await (await fetch(base + "/api/admin/post-eval/queue", { headers: admin })).json()).releasedOften;
+    expect(await summary()).toBeNull();
+    await set(ids[0], "queued", VOICE_RELEASE_WARNING, "storage-unavailable", 5);
+    await set(ids[1], "queued", 9, "storage-unavailable", 9);
+    await set(ids[2], "running", 4, "scorer-unavailable", 1); // being scored again: still keeps being released
+    await set(ids[3], "queued", VOICE_RELEASE_WARNING - 1, "scorer-unavailable", 0); // not yet repeatedly
+    await set(ids[4], "failed", VOICE_MAX_RELEASES, "scorer-unavailable", 0); // no longer waiting
+    await set(ids[5], "completed", 10, "scorer-unavailable", 0);
+    expect(await summary()).toEqual({ jobs: 3, reason: "storage-unavailable" });
+    // A tie goes to the reason seen most recently.
+    await set(ids[6], "queued", 5, "scorer-unavailable", 2);
+    expect(await summary()).toEqual({ jobs: 4, reason: "scorer-unavailable" });
+
+    // Non-admins: no queue, and the job page carries no release details.
+    await pool.query("UPDATE post_eval_workers SET last_seen_at = now() WHERE id = $1", [worker.id]);
+    expect((await fetch(base + "/api/admin/post-eval/queue", { headers: basic })).status).toBe(403);
+    expect((await fetch(base + "/api/admin/post-eval/queue", { headers: premium })).status).toBe(403);
+    expect(await getVoiceNaturalness(ids[1])).toEqual({ status: "queued", stalled: false, fleet: "online", result: null });
+    expect(await getVoiceNaturalness(ids[2])).toEqual({ status: "running", result: null });
+    expect(JSON.stringify(await (await fetch(base + fleetPath, { headers: basic })).json())).not.toMatch(/releas/i);
   });
 
   it("fails a job after its per-job attempts, and an admin can requeue failed jobs", async () => {

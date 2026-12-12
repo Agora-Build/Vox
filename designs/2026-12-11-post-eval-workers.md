@@ -59,6 +59,14 @@ lease reads as queued or failed, never as in progress. Admins can requeue
 every failed job with a fresh budget (**Retry failed**), independent of any
 worker.
 
+Update (#306): a release spends no attempt, so a job released on every try
+would never finish. Core counts releases with the last reason and time, and
+the 20th fails the job as `released-too-often` (Core's own reason, which a
+worker cannot report); Retry failed resets the count with the attempts. The
+admin queue card shows how many waiting jobs were released three or more times
+and their most common recent reason; job pages show only that such a job failed
+for reasons outside its recording.
+
 ## Data flow
 
 Recordings stay in the job creator's artifact storage. The worker downloads

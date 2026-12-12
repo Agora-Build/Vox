@@ -99,6 +99,7 @@ const MIGRATIONS: Array<{ version: number; description: string; file: string | n
   { version: 73, description: "index scheduled job history for realtime chart gaps", file: "0072_eval_jobs_created_at_index.sql", concurrentIndex: { name: "eval_jobs_created_at_idx", table: "eval_jobs", column: "created_at" } },
   { version: 74, description: "queue agent voice naturalness scoring", file: "0073_eval_voice_jobs.sql" },
   { version: 75, description: "manage Post-Eval workers and their credentials", file: "0074_post_eval_workers.sql" },
+  { version: 76, description: "count Post-Eval job releases and fail jobs released too often", file: "0075_eval_voice_job_releases.sql" },
 ];
 
 const TARGET_VERSION = MIGRATIONS[MIGRATIONS.length - 1].version;

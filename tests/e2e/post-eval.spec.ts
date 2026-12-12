@@ -3,8 +3,9 @@ import { test, expect, type Page } from "@playwright/test";
 /**
  * Post-Eval in the console: how a job page describes agent voice naturalness
  * scoring that is waiting (never "in progress" for a claim that stopped
- * renewing), the scorer shown with a completed score, and the admin's Retry
- * failed action on the Post-Eval page.
+ * renewing), the scorer shown with a completed score, a job failed for being
+ * released too often, and the admin's Retry failed action and repeated-release
+ * warning on the Post-Eval page.
  */
 
 const BASE = "http://localhost:5000";
@@ -17,7 +18,7 @@ async function login(page: Page) {
   await page.waitForURL(/console/);
 }
 
-async function seed(voice: { status: string; attempts: number; leaseExpired?: boolean }) {
+async function seed(voice: { status: string; attempts: number; leaseExpired?: boolean; releases?: number; lastReleaseReason?: string }) {
   const { storage, pool } = await import("../../server/storage");
   const adminId = (await pool.query("SELECT id FROM users WHERE email = $1", ["admin@vox.local"])).rows[0].id as number;
   const provider = (await storage.getAllProviders())[0];
@@ -37,9 +38,11 @@ async function seed(voice: { status: string; attempts: number; leaseExpired?: bo
   const inputs = [{ name: "recordings/session.wav", key: `jobs/${job.id}/recordings/session.wav`, size: 10, recordingId, agentChannel: 1,
     turns: [{ id: `${recordingId}:turn:0`, startS: 1, endS: 2, spans: [{ startS: 1, endS: 2 }] }] }];
   await pool.query(`
-    INSERT INTO eval_voice_jobs (eval_result_id, status, inputs, attempts, lease_id, lease_until)
-    VALUES ($1, $2, $3, $4, CASE WHEN $5 THEN gen_random_uuid() END, CASE WHEN $5 THEN now() - interval '1 minute' END)
-  `, [result.id, voice.status, JSON.stringify(inputs), voice.attempts, !!voice.leaseExpired]);
+    INSERT INTO eval_voice_jobs (eval_result_id, status, inputs, attempts, lease_id, lease_until,
+      releases, last_release_reason, last_released_at)
+    VALUES ($1, $2, $3, $4, CASE WHEN $5 THEN gen_random_uuid() END, CASE WHEN $5 THEN now() - interval '1 minute' END,
+      $6, $7::text, CASE WHEN $7::text IS NOT NULL THEN now() END)
+  `, [result.id, voice.status, JSON.stringify(inputs), voice.attempts, !!voice.leaseExpired, voice.releases ?? 0, voice.lastReleaseReason ?? null]);
   return { pool, jobId: job.id, resultId: result.id };
 }
 
@@ -81,6 +84,38 @@ test("an admin requeues failed scoring jobs from the Post-Eval page", async ({ p
     await expect(page.getByText(/^Requeued \d+ scoring jobs?$/).first()).toBeVisible();
     const { rows: [row] } = await pool.query("SELECT status, attempts FROM eval_voice_jobs WHERE eval_result_id = $1", [resultId]);
     expect(row).toEqual({ status: "queued", attempts: 0 });
+  } finally {
+    await pool.query("DELETE FROM eval_jobs WHERE id = $1", [jobId]);
+  }
+});
+
+test("a job released too often says plainly that scoring kept failing outside the recording", async ({ page }) => {
+  test.skip(!process.env.DATABASE_URL, "needs the dev DB");
+  test.setTimeout(60_000);
+  const { VOICE_MAX_RELEASES } = await import("../../shared/voice-naturalness");
+  const { pool, jobId } = await seed({ status: "failed", attempts: 0, releases: VOICE_MAX_RELEASES, lastReleaseReason: "storage-unavailable" });
+  try {
+    await login(page);
+    await page.goto(`${BASE}/console/eval-jobs/${jobId}`);
+    await expect(page.getByText("Scoring kept failing for reasons outside this recording; an admin can retry it.")).toBeVisible();
+    await expect(page.getByText("Scoring failed after repeated attempts")).toHaveCount(0);
+    // No release details on the job page.
+    await expect(page.getByText(/storage unavailable|being released/i)).toHaveCount(0);
+  } finally {
+    await pool.query("DELETE FROM eval_jobs WHERE id = $1", [jobId]);
+  }
+});
+
+test("the admin queue card warns about jobs that keep being released", async ({ page }) => {
+  test.skip(!process.env.DATABASE_URL, "needs the dev DB");
+  test.setTimeout(60_000);
+  const { pool, jobId } = await seed({ status: "queued", attempts: 0, releases: 4, lastReleaseReason: "storage-unavailable" });
+  try {
+    await login(page);
+    await page.goto(`${BASE}/console/post-eval`);
+    await expect(page.getByText("Agent voice naturalness queue")).toBeVisible();
+    // Other waiting jobs in the dev DB may change the count (and, if they outnumber this one, the reason).
+    await expect(page.getByTestId("post-eval-queue-released")).toHaveText(/^\d+ jobs? keeps? being released: [a-zA-Z ]+$/);
   } finally {
     await pool.query("DELETE FROM eval_jobs WHERE id = $1", [jobId]);
   }

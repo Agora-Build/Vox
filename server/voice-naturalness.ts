@@ -7,7 +7,7 @@ import { z } from "zod";
 import { recordingAnalyses } from "@shared/recording-analysis";
 import {
   agentSpeechSeconds, voiceCompletionSchema, voiceFailureSchema, voiceInputsSchema, voiceReleaseSchema,
-  VOICE_AUDIO_LIMIT, VOICE_MAX_ATTEMPTS, type VoiceInputs, type VoiceNaturalness,
+  VOICE_AUDIO_LIMIT, VOICE_MAX_ATTEMPTS, VOICE_MAX_RELEASES, type VoiceInputs, type VoiceNaturalness,
 } from "@shared/voice-naturalness";
 import { previewArtifact } from "./artifact-preview";
 import { artifactStorageFailure, getArtifactObjectStream } from "./s3";
@@ -84,23 +84,33 @@ export function voiceQueueRequest(
   return { resultId: result.id, inputs: voiceInputs(job.id, result.rawData, files) };
 }
 
+/**
+ * What the job page shows about a result's scoring. Visible to anyone who can
+ * view the job, so it carries no release counts or reasons — only that a
+ * failed job failed by being released too often (VOICE_MAX_RELEASES releases
+ * fail a job in the same statement, and Retry failed resets the count, so a
+ * failed row at the cap failed that way).
+ */
 export async function getVoiceNaturalness(resultId: number): Promise<VoiceNaturalness | undefined> {
-  const { rows: [row] } = await pool.query<VoiceNaturalness & { stalled: boolean }>(`
+  const { rows: [row] } = await pool.query<VoiceNaturalness & { stalled: boolean; released_too_often: boolean }>(`
     SELECT
       CASE WHEN q.status = 'running' AND q.lease_until <= now()
         THEN CASE WHEN q.attempts >= $2 THEN 'failed' ELSE 'queued' END
         ELSE q.status END AS status,
       q.status = 'running' AND q.lease_until <= now() AND q.attempts < $2 AS stalled,
+      q.status = 'failed' AND q.releases >= $3 AS released_too_often,
       CASE WHEN NOT EXISTS (SELECT 1 FROM post_eval_workers w WHERE w.enabled) THEN 'none'
         WHEN EXISTS (SELECT 1 FROM post_eval_workers w WHERE w.enabled
           AND w.last_seen_at > now() - interval '60 seconds') THEN 'online'
         ELSE 'offline' END AS fleet,
       q.result
     FROM eval_voice_jobs q WHERE q.eval_result_id = $1
-  `, [resultId, MAX_ATTEMPTS]);
+  `, [resultId, MAX_ATTEMPTS, VOICE_MAX_RELEASES]);
   if (!row) return undefined;
   const { status, stalled, fleet, result } = row;
-  return status === "queued" ? { status, stalled, fleet, result } : { status, result };
+  if (status === "queued") return { status, stalled, fleet, result };
+  if (row.released_too_often) return { status, failureReason: "released-too-often", result };
+  return { status, result };
 }
 
 /**
@@ -324,14 +334,22 @@ export function registerVoiceNaturalnessRoutes(app: Express) {
         const release = voiceReleaseSchema.safeParse(req.body);
         if (release.success) {
           // Infrastructure outage: back to the queue, and the attempt this
-          // claim took is returned.
-          const updated = await client.query(`
-            UPDATE eval_voice_jobs SET worker_id = NULL, lease_id = NULL, lease_until = NULL, status = 'queued',
+          // claim took is returned. The release is counted, and the
+          // VOICE_MAX_RELEASES-th fails the job instead (#306).
+          const { rows: [released] } = await client.query<{ status: string; releases: number }>(`
+            UPDATE eval_voice_jobs SET worker_id = NULL, lease_id = NULL, lease_until = NULL,
+              status = CASE WHEN releases + 1 >= $5 THEN 'failed' ELSE 'queued' END,
+              releases = releases + 1, last_release_reason = $4, last_released_at = now(),
               attempts = GREATEST(attempts - 1, 0), available_at = now() + $3 * interval '1 second'
             WHERE eval_result_id = $1 AND lease_id = $2 AND status = 'running' AND lease_until > now()
-          `, [claim.id, claim.lease, RELEASE_DELAY_SECONDS]);
-          if (updated.rowCount) console.warn(`[post-eval] Worker ${workerId} released result ${claim.id}: ${release.data.reason}`);
-          return updated.rowCount ? 204 : 409;
+            RETURNING status, releases
+          `, [claim.id, claim.lease, RELEASE_DELAY_SECONDS, release.data.reason, VOICE_MAX_RELEASES]);
+          if (!released) return 409;
+          console.warn(`[post-eval] Worker ${workerId} released result ${claim.id}: ${release.data.reason}`);
+          if (released.status === "failed") {
+            console.warn(`[post-eval] Result ${claim.id} failed: released-too-often (${released.releases} releases)`);
+          }
+          return 204;
         }
         const failure = voiceFailureSchema.safeParse(req.body);
         const submission = voiceCompletionSchema.safeParse(req.body);

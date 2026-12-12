@@ -1,4 +1,5 @@
-import type { VoiceNaturalness, VoiceScorer } from "@shared/voice-naturalness";
+import type { PostEvalQueue } from "@shared/post-eval";
+import type { VoiceNaturalness, VoiceReleaseReason, VoiceScorer } from "@shared/voice-naturalness";
 
 /** How long a finished job's page keeps polling for artifacts and scoring. */
 export const POST_COMPLETION_POLL_MS = 30 * 60_000;
@@ -34,6 +35,9 @@ export function jobDetailRefetchInterval(data: JobDetailPollState | undefined, n
 export function voiceStatusText(voice: VoiceNaturalness): string {
   if (voice.result) return `${voice.result.ratedTurns} of ${voice.result.eligibleTurns} agent turns rated by UTMOS`;
   if (voice.status === "running") return "Scoring in progress";
+  if (voice.status === "failed" && voice.failureReason === "released-too-often") {
+    return "Scoring kept failing for reasons outside this recording; an admin can retry it.";
+  }
   if (voice.status === "failed") return "Scoring failed after repeated attempts";
   if (voice.fleet === "none") return "Queued, but no Post-Eval worker is enabled to score it";
   if (voice.stalled) return "Queued again: the previous scoring attempt stopped responding";
@@ -51,4 +55,22 @@ export function scorerText(scorer: VoiceScorer | undefined): string | null {
   const device = scorer.device === "cuda" ? "CUDA" : scorer.device === "cpu" ? "CPU"
     : scorer.device === "mixed" ? "CUDA and CPU" : null;
   return [scorer.model, scorer.id, device].filter(Boolean).join(" · ");
+}
+
+const releaseReasons: Record<VoiceReleaseReason, string> = {
+  "scorer-unavailable": "Sonda unavailable",
+  "storage-unavailable": "storage unavailable",
+  "core-unavailable": "Core not taking scores",
+  "worker-stopping": "worker shutting down",
+};
+
+/**
+ * The admin queue card's warning about jobs workers keep returning to the
+ * queue, e.g. "4 jobs keep being released: storage unavailable"; null when
+ * there are none.
+ */
+export function releasedOftenText(releasedOften: PostEvalQueue["releasedOften"]): string | null {
+  if (!releasedOften) return null;
+  const { jobs, reason } = releasedOften;
+  return `${jobs} ${jobs === 1 ? "job keeps" : "jobs keep"} being released: ${releaseReasons[reason] ?? reason}`;
 }
