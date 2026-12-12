@@ -18,9 +18,12 @@ const d = process.env.DATABASE_URL ? describe : describe.skip;
 type Core = { origin: string; id: string; child: ChildProcess };
 const processes: Core[] = [], sockets: WebSocket[] = [];
 const routingSecret = "isolated-multi-core-routing-secret-32-characters";
+// Replicas share one session secret, as in production, so a cookie A signs is
+// accepted by B. Set here: neither .env nor the gate exports SESSION_SECRET.
+const sessionSecret = "isolated-multi-core-session-secret-32-characters";
 async function startCore(orgSchema: string): Promise<Core> {
   const child = spawn(process.execPath, ["node_modules/tsx/dist/cli.mjs", "tests/helpers/browser-core-process.ts"], {
-    cwd: process.cwd(), env: { ...process.env, VOX_CORE_ROUTING_SECRET: routingSecret,
+    cwd: process.cwd(), env: { ...process.env, VOX_CORE_ROUTING_SECRET: routingSecret, SESSION_SECRET: sessionSecret,
       WEB_SESSION_MINT_TIMEOUT_SECONDS: String(MAX_MINT_TIMEOUT_SECONDS),
       TEST_BROWSER_ORG_SCHEMA: orgSchema, TEST_PLUGIN_DATABASE_URL }, stdio: ["ignore", "pipe", "pipe"],
   });
@@ -98,7 +101,9 @@ d("real independent Core processes", () => {
     agentId = (await storage.createEvalAgent({ name: `multi-${stamp}`, tokenId, currentLeaseId: lease, state: "occupied", metadata: { browserAssistance: "1" } })).id;
     jobId = (await pool.query("INSERT INTO eval_jobs (created_by, eval_agent_id, status, started_at, snapshot) VALUES ($1,$2,'running',date_trunc('milliseconds',clock_timestamp()),$3) RETURNING id", [userId, agentId, snapshot()])).rows[0].id;
     [a, b] = await Promise.all([startCore(orgs.schema), startCore(orgs.schema)]);
-    cookie = (await post(a, "/test/login", { userId })).headers.get("set-cookie")!.split(";")[0];
+    const login = await post(a, "/test/login", { userId });
+    expect(login.status, await login.clone().text()).toBe(200);
+    cookie = login.headers.get("set-cookie")!.split(";")[0];
     await connect(a);
   });
   afterAll(async () => {
