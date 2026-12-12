@@ -12,7 +12,8 @@
  * `/api/secrets/:name`. Note that prefix matching does NOT relate
  * `/api/org-secrets` to `/api/secrets` — they are separate entries on purpose.
  *
- * The test beside this file SCANS server/routes.ts and asserts that every
+ * The test beside this file SCANS server/routes.ts (and every other Core
+ * module that registers admin routes, e.g. server/post-eval-workers.ts) and asserts that every
  * handler returning a plaintext credential resolves sensitive — it does not
  * merely re-list what is here, because a hand-written list cannot detect the
  * route nobody added to either file. That is not hypothetical: it is how
@@ -27,6 +28,7 @@ export const SENSITIVE_PATHS = new Set([
   "/api/org-secrets",            // sibling path: NOT covered by the entry above
   "/api/eval-agent-tokens",      // POST returns the agent token in plaintext, once
   "/api/admin/broker-tokens",    // POST returns the registration token, once
+  "/api/admin/post-eval/workers", // POST and PATCH /:id (rotate) return the worker token, once
   "/api/brokers/register",       // returns the per-broker mintSecret, once
   "/api/brokers/account-session", // scoped grants and private checkpoint payloads
   // These three carry the credential in a LATER path segment, so a prefix is
