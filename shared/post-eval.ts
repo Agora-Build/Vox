@@ -9,3 +9,10 @@ export interface ManagedPostEvalWorker extends PostEvalWorker {
   hasToken: boolean;
   lastSeenAt: string | null;
 }
+
+/** Agent voice naturalness jobs by state (admin view). */
+export interface PostEvalQueue {
+  queued: number;
+  running: number;
+  failed: number;
+}

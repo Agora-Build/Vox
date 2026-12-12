@@ -11,15 +11,18 @@ await vi.hoisted(async () => {
   }
 });
 
+const storageObject = vi.hoisted(() => ({ mode: "ok" as "ok" | "missing" | "down" | "resized" }));
 vi.mock("../server/s3", () => ({
-  getArtifactObjectStream: async () => ({
-    body: Readable.from([Buffer.from("wav")]), contentLength: 3, close: () => {},
-  }),
+  getArtifactObjectStream: async () => {
+    if (storageObject.mode === "missing") throw Object.assign(new Error("The specified key does not exist."), { name: "NoSuchKey" });
+    if (storageObject.mode === "down") throw Object.assign(new Error("connect ECONNREFUSED"), { name: "TimeoutError" });
+    return { body: Readable.from([Buffer.from("wav")]), contentLength: storageObject.mode === "resized" ? 4 : 3, close: () => {} };
+  },
 }));
 
 import { pool, storage } from "../server/storage";
 import { registerPostEvalWorkerRoutes } from "../server/post-eval-workers";
-import { getVoiceNaturalness, registerVoiceNaturalnessRoutes, voiceInputs } from "../server/voice-naturalness";
+import { getVoiceNaturalness, registerVoiceNaturalnessRoutes, summarizeNaturalness, voiceInputs } from "../server/voice-naturalness";
 
 describe.skipIf(!process.env.DATABASE_URL)("voice naturalness queue", () => {
   let base: string;
@@ -143,6 +146,7 @@ describe.skipIf(!process.env.DATABASE_URL)("voice naturalness queue", () => {
       method: "POST", headers: { ...headers, "X-Vox-Voice-Lease": lease, "Content-Type": "application/json" },
       body: JSON.stringify({ profileVersion: "1.0.0", scores }),
     });
+    expect((await complete([[7, 11]], second.lease)).status).toBe(400); // scores are 0-10
     expect((await complete([[7, 9]], first.lease)).status).toBe(409);
     expect((await complete([[7, 9]], second.lease, auth)).status).toBe(409);
     expect((await complete([[7]], second.lease)).status).toBe(400);
@@ -191,6 +195,187 @@ describe.skipIf(!process.env.DATABASE_URL)("voice naturalness queue", () => {
       await client.query("ROLLBACK");
       client.release();
       await disabling;
+    }
+  });
+  // ---- Fixtures for the queue tests below: each test seeds its own result and
+  // parks every other job, so a claim can only pick the job under test.
+  let ownerId: number;
+  let fresh: { id: number; auth: Record<string, string> } | undefined;
+  async function liveWorker() {
+    if (!fresh) {
+      const worker = await (await manage("POST", adminPath, admin, { name: "Vox GPU 03" })).json();
+      fresh = { id: worker.id, auth: { Authorization: `Bearer ${worker.token}` } };
+    }
+    await pool.query("UPDATE post_eval_workers SET enabled = (id = $1)", [fresh.id]);
+    return fresh;
+  }
+  async function seedJob({ kind = "eval" }: { kind?: string } = {}) {
+    if (!ownerId) ownerId = (await pool.query("SELECT id FROM users WHERE username = 'voice'")).rows[0].id;
+    await pool.query("UPDATE eval_voice_jobs SET status = 'completed', worker_id = NULL, lease_id = NULL, lease_until = NULL");
+    const { rows: [job] } = await pool.query(
+      "INSERT INTO eval_jobs (created_by, status, kind) VALUES ($1, 'completed', $2) RETURNING id", [ownerId, kind],
+    );
+    const { rows: [result] } = await pool.query(
+      "INSERT INTO eval_results (eval_job_id, provider_id) VALUES ($1, 'voice') RETURNING id", [job.id],
+    );
+    const data = { recording_analysis: [{ file: sourceFile, recordingId, agentChannel: 0,
+      turns: [{ id: `${recordingId}:turn:0`, index: 0, agentSpans: [{ start_s: 1, end_s: 2 }] }] }] };
+    const inputs = voiceInputs(job.id, data, [{ name: sourceFile, url: `jobs/${job.id}/${sourceFile}`, size: 3 }]);
+    await pool.query("INSERT INTO eval_voice_jobs (eval_result_id, inputs) VALUES ($1, $2)", [result.id, JSON.stringify(inputs)]);
+    return result.id as number;
+  }
+  const claimAs = async (headers: Record<string, string>) => {
+    const response = await fetch(base + claimPath, { method: "POST", headers });
+    return response.status === 200 ? await response.json() as { id: number; lease: string } : undefined;
+  };
+  const report = (claim: { id: number; lease: string }, headers: Record<string, string>, body: object) =>
+    fetch(`${base}/api/vox-eval-sondad/jobs/${claim.id}/complete`, {
+      method: "POST", headers: { ...headers, "X-Vox-Voice-Lease": claim.lease, "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    });
+  const row = async (id: number) => (await pool.query(
+    "SELECT status, attempts, worker_id, lease_id, available_at > now() + interval '45 seconds' AS backed_off FROM eval_voice_jobs WHERE eval_result_id = $1",
+    [id])).rows[0];
+
+  it("weights turns by their agent speech, not the gap between their first and last word", () => {
+    const turn = (id: string, spans: Array<[number, number]>) => ({
+      id, startS: spans[0][0], endS: spans[spans.length - 1][1], spans: spans.map(([startS, endS]) => ({ startS, endS })),
+    });
+    const inputs = [{ name: "a.wav", key: "k", size: 3, recordingId, agentChannel: 1,
+      turns: [turn("t0", [[1, 2], [5, 6]]), turn("t1", [[10, 12]]), turn("t2", [[20, 21]])] }];
+    // 2 s of speech at 4 and 2 s at 10 → 7.0 (bounding spans of 5 s and 2 s would give 5.71); the unrated turn has no weight.
+    expect(summarizeNaturalness(inputs, { profileVersion: "1", scores: [[4, 10, null]] })).toMatchObject({
+      score: 7, ratedTurns: 2, eligibleTurns: 3,
+      recordings: [{ file: "a.wav", turns: [{ id: "t0", startS: 1, endS: 6, score: 4 }, { id: "t1", score: 10 }, { id: "t2", score: null }] }],
+    });
+    expect(summarizeNaturalness(inputs, { profileVersion: "1", scores: [[null, null, null]] })?.score).toBeNull();
+    expect(summarizeNaturalness(inputs, { profileVersion: "1", scores: [[4, 10]] })).toBeNull();
+  });
+
+  it("releases an infrastructure failure without spending an attempt, and validates the reason", async () => {
+    const worker = await liveWorker();
+    const id = await seedJob();
+    const claim = (await claimAs(worker.auth))!;
+    expect(claim.id).toBe(id);
+    expect((await row(id)).attempts).toBe(1);
+    expect((await report(claim, worker.auth, { released: true, reason: "power-cut" })).status).toBe(400);
+    expect((await report(claim, worker.auth, { released: true })).status).toBe(400);
+    expect((await report({ ...claim, lease: "f41ea640-9989-4e15-b4f1-0a47d1c2263d" }, worker.auth,
+      { released: true, reason: "scorer-unavailable" })).status).toBe(409);
+    expect((await report(claim, worker.auth, { released: true, reason: "scorer-unavailable" })).status).toBe(204);
+    expect(await row(id)).toEqual({ status: "queued", attempts: 0, worker_id: null, lease_id: null, backed_off: true });
+    expect(await getVoiceNaturalness(id)).toMatchObject({ status: "queued", stalled: false, fleet: "online" });
+    // The lease is gone: the release cannot be replayed.
+    expect((await report(claim, worker.auth, { released: true, reason: "scorer-unavailable" })).status).toBe(409);
+    // Repeated outages never fail the job.
+    for (let i = 0; i < 5; i++) {
+      await pool.query("UPDATE eval_voice_jobs SET available_at = now() WHERE eval_result_id = $1", [id]);
+      const again = (await claimAs(worker.auth))!;
+      expect((await report(again, worker.auth, { released: true, reason: "storage-unavailable" })).status).toBe(204);
+    }
+    expect(await row(id)).toMatchObject({ status: "queued", attempts: 0 });
+  });
+
+  it("fails a job after its per-job attempts, and an admin can requeue failed jobs", async () => {
+    const worker = await liveWorker();
+    const id = await seedJob();
+    expect((await report({ id, lease: "f41ea640-9989-4e15-b4f1-0a47d1c2263d" }, worker.auth, { failed: true })).status).toBe(409);
+    for (let attempt = 1; attempt <= 3; attempt++) {
+      await pool.query("UPDATE eval_voice_jobs SET available_at = now() WHERE eval_result_id = $1", [id]);
+      const claim = (await claimAs(worker.auth))!;
+      expect(claim.id).toBe(id);
+      expect((await report(claim, worker.auth, { failed: true, reason: "nonsense" })).status).toBe(400);
+      expect((await report(claim, worker.auth, { failed: true, reason: "recording-mismatch" })).status).toBe(204);
+      expect(await row(id)).toMatchObject({ status: attempt < 3 ? "queued" : "failed", attempts: attempt });
+    }
+    await pool.query("UPDATE eval_voice_jobs SET available_at = now() WHERE eval_result_id = $1", [id]);
+    expect(await claimAs(worker.auth)).toBeUndefined();
+    expect(await getVoiceNaturalness(id)).toEqual({ status: "failed", result: null });
+
+    const queuePath = "/api/admin/post-eval/queue";
+    expect((await fetch(base + queuePath, { headers: basic })).status).toBe(403);
+    expect((await manage("POST", `${queuePath}/retry-failed`, basic, {})).status).toBe(403);
+    expect(await (await fetch(base + queuePath, { headers: admin })).json()).toMatchObject({ failed: 1 });
+    const retried = await manage("POST", `${queuePath}/retry-failed`, admin, {});
+    expect(await retried.json()).toEqual({ requeued: 1 });
+    expect(await row(id)).toMatchObject({ status: "queued", attempts: 0 });
+    expect((await claimAs(worker.auth))?.id).toBe(id);
+  });
+
+  it("reads an expired lease as queued (stalled) or failed, never in progress, and marks it on the next claim", async () => {
+    const worker = await liveWorker();
+    const id = await seedJob();
+    const claim = (await claimAs(worker.auth))!;
+    expect(await getVoiceNaturalness(id)).toEqual({ status: "running", result: null });
+    await pool.query("UPDATE eval_voice_jobs SET lease_until = now() - interval '1 second' WHERE eval_result_id = $1", [id]);
+    expect(await getVoiceNaturalness(id)).toEqual({ status: "queued", stalled: true, fleet: "online", result: null });
+    await pool.query("UPDATE post_eval_workers SET last_seen_at = now() - interval '5 minutes'");
+    expect((await getVoiceNaturalness(id))?.fleet).toBe("offline");
+    await pool.query("UPDATE post_eval_workers SET enabled = false");
+    expect((await getVoiceNaturalness(id))?.fleet).toBe("none");
+    await pool.query("UPDATE post_eval_workers SET enabled = (id = $1)", [worker.id]);
+    await pool.query("UPDATE eval_voice_jobs SET attempts = 3 WHERE eval_result_id = $1", [id]);
+    expect(await getVoiceNaturalness(id)).toEqual({ status: "failed", result: null });
+    expect((await report(claim, worker.auth, { released: true, reason: "worker-stopping" })).status).toBe(409);
+    expect(await claimAs(worker.auth)).toBeUndefined();
+    expect((await row(id)).status).toBe("failed");
+  });
+
+  it("marks exhausted claims without waiting behind a row another transaction holds", async () => {
+    const worker = await liveWorker();
+    const held = await seedJob();
+    await pool.query(`UPDATE eval_voice_jobs SET status = 'running', attempts = 3, lease_id = gen_random_uuid(),
+      lease_until = now() - interval '1 second', worker_id = $2 WHERE eval_result_id = $1`, [held, worker.id]);
+    const client = await pool.connect();
+    try {
+      await client.query("BEGIN");
+      await client.query("SELECT 1 FROM eval_voice_jobs WHERE eval_result_id = $1 FOR UPDATE", [held]);
+      const claim = Promise.race([
+        fetch(base + claimPath, { method: "POST", headers: worker.auth }).then((response) => response.status),
+        new Promise((resolve) => setTimeout(() => resolve("blocked"), 3000)),
+      ]);
+      expect(await claim).toBe(204);
+    } finally {
+      await client.query("ROLLBACK");
+      client.release();
+    }
+    expect(await claimAs(worker.auth)).toBeUndefined();
+    expect((await row(held)).status).toBe("failed");
+  });
+
+  it("never hands an analysis to a worker, even with a queue row", async () => {
+    const worker = await liveWorker();
+    const id = await seedJob({ kind: "analyze" });
+    expect(await claimAs(worker.auth)).toBeUndefined();
+    // A row forced into a running claim is still fenced off every worker route.
+    const lease = "6f0c8a1e-4c55-4f0c-9d55-3f1f3f9d2a11";
+    await pool.query(`UPDATE eval_voice_jobs SET status = 'running', attempts = 1, lease_id = $2,
+      lease_until = now() + interval '90 seconds', worker_id = $3 WHERE eval_result_id = $1`, [id, lease, worker.id]);
+    const headers = { ...worker.auth, "X-Vox-Voice-Lease": lease };
+    expect((await fetch(`${base}/api/vox-eval-sondad/jobs/${id}/recordings/0`, { headers })).status).toBe(409);
+    expect((await fetch(`${base}/api/vox-eval-sondad/jobs/${id}/renew`, { method: "POST", headers })).status).toBe(409);
+  });
+
+  it("answers recording downloads with distinct statuses for the lease, the job, and storage", async () => {
+    const worker = await liveWorker();
+    const id = await seedJob();
+    const claim = (await claimAs(worker.auth))!;
+    const headers = { ...worker.auth, "X-Vox-Voice-Lease": claim.lease };
+    const get = (index: string | number, h = headers) => fetch(`${base}/api/vox-eval-sondad/jobs/${id}/recordings/${index}`, { headers: h });
+    try {
+      expect((await get(0)).status).toBe(200);
+      expect((await get(1)).status).toBe(404); // no such recording in this job
+      expect((await get("x")).status).toBe(404);
+      expect((await get(0, { ...worker.auth, "X-Vox-Voice-Lease": "f41ea640-9989-4e15-b4f1-0a47d1c2263d" })).status).toBe(409);
+      expect((await get(0, { Authorization: `Bearer pe_${"1".repeat(64)}`, "X-Vox-Voice-Lease": claim.lease })).status).toBe(401);
+      storageObject.mode = "resized";
+      expect((await get(0)).status).toBe(422); // differs from the recorded evidence: a per-job failure
+      storageObject.mode = "missing";
+      expect((await get(0)).status).toBe(404);
+      storageObject.mode = "down";
+      expect((await get(0)).status).toBe(503); // storage outage: the worker releases the job
+    } finally {
+      storageObject.mode = "ok";
     }
   });
 });
