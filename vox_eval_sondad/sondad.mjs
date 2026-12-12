@@ -2,8 +2,8 @@
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
 import { lookup as dnsLookup } from "node:dns/promises";
-import { createWriteStream, openAsBlob } from "node:fs";
-import { mkdtemp, rm } from "node:fs/promises";
+import { createWriteStream } from "node:fs";
+import { mkdtemp, open, rm, stat } from "node:fs/promises";
 import { isIP } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -14,9 +14,34 @@ import { pathToFileURL } from "node:url";
 import { promisify } from "node:util";
 
 const run = promisify(execFile);
-const MAX_CLIP_SECONDS = 290;
 export const VOX_JOB_PATH = "/api/vox-eval-sondad/jobs";
-const PROFILE = "vox_naturalness";
+
+// Sonda's batch UTMOS endpoint (Agora-Build/Sonda, src/acoustic_batch.rs and
+// src/main.rs score_utmos_batch). Scores from it are not comparable with the
+// per-turn evaluation path this worker used before, hence a new scorer id.
+export const SCORER_ID = "sonda-utmos-batch-v1";
+/** SONDA_VERSION, when the deployment sets it (for example the Sonda image digest), is stored with the scores. */
+export const SONDA_VERSION_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._:/@+-]{0,199}$/;
+export const BATCH_PATH = "/v1/acoustics/utmos/batch";
+/** The response contract this worker reads (acoustic_batch.rs `score`, speech.rs UTMOS_MODEL). */
+const BATCH_SCHEMA = "1.0";
+const BATCH_MODEL = "UTMOS22 Strong";
+/** The worker sends the agent channel as 16 kHz mono, Sonda's speech rate (audio.rs SPEECH_RATE), so Sonda does not resample. */
+export const SPEECH_RATE = 16_000;
+/** A recording may last at most 300 s, counted in decoded frames; exactly 300 s is accepted (audio.rs MAX_SECONDS, decode). */
+export const MAX_BATCH_FRAMES = 300 * SPEECH_RATE;
+/** Sonda refuses a batch of more than 512 acoustic windows (acoustic_batch.rs MAX_WINDOWS); plan with headroom. */
+const PLANNED_WINDOWS = 500;
+/**
+ * The batch is synchronous: Sonda answers when UTMOS has run. The floor covers
+ * decoding (Sonda's own FFmpeg limits are 15 s + 45 s), its two nvidia-smi
+ * checks and loading utmos.pt; each second of speech adds one second, enough
+ * for UTMOS on the CPU when Sonda cannot take the GPU. A request holds at most
+ * 300 s of audio, so the ceiling (floor + 300 s) only guards against a hang.
+ */
+const BATCH_TIMEOUT_FLOOR_MS = 60_000;
+const BATCH_TIMEOUT_PER_SPEECH_SECOND_MS = 1000;
+const BATCH_TIMEOUT_CEILING_MS = 6 * 60_000;
 const IDLE_DELAY_MS = 5000;
 const MAX_BACKOFF_MS = 5 * 60_000;
 const RENEW_INTERVAL_MS = 25_000;
@@ -56,11 +81,12 @@ export class LeaseLost extends Error {
 }
 
 export class HttpError extends Error {
-  /** @param {number} status */
-  constructor(status) {
-    super(`HTTP ${status}`);
+  /** @param {number} status @param {string} [detail] the service's own explanation, bounded */
+  constructor(status, detail) {
+    super(detail ? `HTTP ${status}: ${detail}` : `HTTP ${status}`);
     this.name = "HttpError";
     this.status = status;
+    this.detail = detail;
   }
 }
 
@@ -161,14 +187,23 @@ async function request(base, path, options, signal, timeout = 30_000) {
 }
 
 /**
- * Classify a failed Sonda call: unreachable, timed out, overloaded (5xx, 408,
- * 429) is an outage; any other HTTP refusal is about this job's audio.
+ * Classify a failed batch request. Unreachable, timed out, busy (503: its one
+ * batch slot is taken) or any other 5xx, 408 and 429 are outages, and so is a
+ * Sonda without the batch route (404/405: an older build). Any other refusal
+ * (422 invalid input, 400 a malformed request, 413 too large) is about this
+ * job's audio or spans; the message carries Sonda's own `detail`.
  * @param {unknown} error
  */
 function sondaError(error) {
   if (error instanceof JobFailure || error instanceof InfraFailure || error instanceof LeaseLost) return error;
-  if (error instanceof HttpError && error.status < 500 && error.status !== 408 && error.status !== 429) {
-    return new JobFailure("scorer-rejected", `Sonda refused the request: ${error.message}`);
+  if (error instanceof HttpError) {
+    if (error.status === 404 || error.status === 405) {
+      return new InfraFailure("scorer-unavailable", `Sonda has no UTMOS batch endpoint (${error.message})`);
+    }
+    if (error.status === 503) return new InfraFailure("scorer-unavailable", `Sonda's batch slot is busy (${error.message})`);
+    if (error.status < 500 && error.status !== 408 && error.status !== 429) {
+      return new JobFailure("scorer-rejected", `Sonda refused the batch: ${error.message}`);
+    }
   }
   return new InfraFailure("scorer-unavailable", `Sonda is unavailable: ${describeError(error)}`);
 }
@@ -197,8 +232,9 @@ const finite = (/** @type {unknown} */ value) => typeof value === "number" && Nu
 
 /**
  * Throws JobFailure("invalid-input") unless every recording names agent
- * channel 0 or 1 and every turn and span is finite, non-negative and ordered —
- * checked before any value reaches an FFmpeg argument or filter.
+ * channel 0 or 1 and every turn carries its agent speech spans, each finite,
+ * non-negative, ordered and inside its turn — checked before any value
+ * reaches an FFmpeg argument or a Sonda manifest.
  * @param {any} claim
  */
 export function validateClaim(claim) {
@@ -215,7 +251,8 @@ export function validateClaim(claim) {
       if (!finite(turn?.startS) || !finite(turn?.endS) || turn.startS < 0 || turn.endS <= turn.startS) {
         throw invalid("Turn times must be finite, non-negative and ordered");
       }
-      for (const span of turn.spans ?? []) {
+      if (!Array.isArray(turn.spans)) throw invalid("Turn has no agent speech spans");
+      for (const span of turn.spans) {
         if (!finite(span?.startS) || !finite(span?.endS) || span.startS < turn.startS || span.endS > turn.endS
           || span.endS <= span.startS) {
           throw invalid("Span times must be finite, ordered and inside their turn");
@@ -287,64 +324,299 @@ export async function renewLease(vox, path, headers, signal, retryMs = RENEW_RET
 }
 
 // ---------------------------------------------------------------------------
-// Per-turn Sonda evaluations (POST /v1/evaluations, then poll). Specific to
-// the per-turn transport: readProfile, rateClip and rateTurn.
+// Sonda batch UTMOS (POST /v1/acoustics/utmos/batch): one synchronous request
+// per recording (per chunk of one, when it is longer than Sonda accepts) with
+// the agent channel and each turn's speech spans.
 
-/** @param {URL} sonda @param {AbortSignal} signal */
-async function readProfile(sonda, signal) {
-  const response = await request(sonda, "/v1/profiles", {}, signal, 5000);
-  const { profiles } = await response.json();
-  const profile = Array.isArray(profiles) && profiles.find((entry) => entry?.id === PROFILE);
-  if (typeof profile?.version !== "string" || !profile.version.trim()) {
-    throw new Error(`Profile ${PROFILE} is unavailable`);
+/** @typedef {{ startS: number; endS: number }} Span */
+/** @typedef {{ index: number; spans: Array<{ start_s: number; end_s: number }>; seconds: number }} BatchTurn */
+/** @typedef {{ startFrame: number; endFrame: number; turns: BatchTurn[] }} Batch */
+
+/** Whether a span rounds to no samples: Sonda drops such windows (acoustic_batch.rs into_windows), the worker drops such spans. */
+const noSamples = (/** @type {number} */ startS, /** @type {number} */ endS) =>
+  Math.round(startS * SPEECH_RATE) === Math.round(endS * SPEECH_RATE);
+
+/**
+ * How many acoustic windows Sonda makes of one merged span (turns.rs
+ * acoustic_windows): one up to 15 s, else ceil(duration / 8) windows of 8 s.
+ * An upper bound, since Sonda also drops windows without samples.
+ * @param {number} startS @param {number} endS
+ */
+export function windowCount(startS, endS) {
+  const duration = Math.round((endS - startS) * 1e6) / 1e6;
+  return duration <= 15 ? 1 : Math.ceil(duration / 8);
+}
+
+/** Sorted spans with touching or overlapping ones merged, as Sonda merges them within a turn. @param {Span[]} spans */
+function mergeSpans(spans) {
+  /** @type {Span[]} */
+  const merged = [];
+  for (const span of [...spans].sort((a, b) => a.startS - b.startS)) {
+    const last = merged[merged.length - 1];
+    if (last && span.startS <= last.endS) last.endS = Math.max(last.endS, span.endS);
+    else merged.push({ startS: span.startS, endS: span.endS });
   }
-  return /** @type {{ id: string; version: string }} */ (profile);
+  return merged;
+}
+
+/** Intervals merged only where they strictly overlap, so a shared endpoint stays a valid cut. @param {Span[]} intervals */
+function strictUnion(intervals) {
+  /** @type {Span[]} */
+  const union = [];
+  for (const interval of [...intervals].sort((a, b) => a.startS - b.startS)) {
+    const last = union[union.length - 1];
+    if (last && interval.startS < last.endS) last.endS = Math.max(last.endS, interval.endS);
+    else union.push({ startS: interval.startS, endS: interval.endS });
+  }
+  return union;
+}
+
+/** Whether `t` lies strictly inside one of the union's intervals. @param {Span[]} union @param {number} t */
+function strictlyInside(union, t) {
+  let low = 0;
+  let high = union.length - 1;
+  while (low <= high) {
+    const middle = (low + high) >> 1;
+    if (union[middle].endS <= t) low = middle + 1;
+    else if (union[middle].startS >= t) high = middle - 1;
+    else return true;
+  }
+  return false;
 }
 
 /**
- * Whether Sonda can score now, checked before claiming so an outage never
- * takes work from the queue. Resolves what scoring needs from Sonda (the
- * profile version); rejects with InfraFailure("scorer-unavailable").
- * @param {URL} sonda @param {AbortSignal} signal
+ * Plan the batch requests for one recording of `totalFrames` 16 kHz frames.
+ * Each turn's spans are clamped to the recording, merged as Sonda merges them,
+ * and dropped when nothing (or no sample) is left; a turn with no span left is
+ * not sent and scores null. A recording within Sonda's limits (300 s and 512
+ * windows per request) is one request carrying the spans as they are. A longer
+ * one is cut into chunks within the limits, each cut placed where it splits no
+ * turn if possible, else between two spans of one turn, else through a span.
+ * Every span sent is re-based to its chunk's start; a turn split across chunks
+ * appears in each, with the seconds of speech it was sent there.
+ * @param {Array<{ spans: Span[] }>} turns @param {number} totalFrames
+ * @returns {Batch[]}
  */
-export async function sondaReady(sonda, signal) {
+export function planBatches(turns, totalFrames) {
+  const totalS = totalFrames / SPEECH_RATE;
+  /** @type {Array<Span & { index: number }>} */
+  const pieces = [];
+  /** @type {Span[]} */
+  const envelopes = [];
+  turns.forEach((turn, index) => {
+    const spans = mergeSpans(turn.spans
+      .map((span) => ({ startS: Math.max(0, span.startS), endS: Math.min(totalS, span.endS) }))
+      .filter((span) => span.startS < span.endS))
+      .filter((span) => !noSamples(span.startS, span.endS));
+    for (const span of spans) pieces.push({ index, ...span });
+    if (spans.length) envelopes.push({ startS: spans[0].startS, endS: Math.max(...spans.map((span) => span.endS)) });
+  });
+  pieces.sort((a, b) => a.startS - b.startS || a.endS - b.endS);
+  const turnUnion = strictUnion(envelopes);
+  const spanUnion = strictUnion(pieces);
+  const boundaries = [...new Set(pieces.flatMap((piece) => [piece.startS, piece.endS]))].sort((a, b) => a - b);
+
+  /** The pieces clipped to [startFrame, endFrame], re-based to its start, grouped by turn in claim order. */
+  const clip = (/** @type {typeof pieces} */ list, /** @type {number} */ startFrame, /** @type {number} */ endFrame) => {
+    const fromS = startFrame / SPEECH_RATE;
+    // Sonda's own duration of the chunk (frames / rate), which every span end must not pass.
+    const durationS = (endFrame - startFrame) / SPEECH_RATE;
+    /** @type {Map<number, BatchTurn>} */
+    const byTurn = new Map();
+    for (const piece of list) {
+      const startS = Math.max(piece.startS - fromS, 0);
+      const endS = Math.min(piece.endS - fromS, durationS);
+      if (!(startS < endS) || noSamples(startS, endS)) continue;
+      const turn = byTurn.get(piece.index) ?? { index: piece.index, spans: [], seconds: 0 };
+      turn.spans.push({ start_s: startS, end_s: endS });
+      turn.seconds += endS - startS;
+      byTurn.set(piece.index, turn);
+    }
+    return [...byTurn.values()].sort((a, b) => a.index - b.index);
+  };
+  const windowsIn = (/** @type {BatchTurn[]} */ batchTurns) =>
+    batchTurns.reduce((total, turn) => total + turn.spans.reduce((sum, span) => sum + windowCount(span.start_s, span.end_s), 0), 0);
+
+  /** @type {Batch[]} */
+  const batches = [];
+  const add = (/** @type {number} */ startFrame, /** @type {number} */ endFrame, /** @type {typeof pieces} */ list) => {
+    const batchTurns = clip(list, startFrame, endFrame);
+    if (batchTurns.length) batches.push({ startFrame, endFrame, turns: batchTurns });
+  };
+  let cursor = 0;
+  for (;;) {
+    const cursorS = cursor / SPEECH_RATE;
+    const remaining = pieces.filter((piece) => piece.endS > cursorS
+      && !noSamples(Math.max(piece.startS, cursorS) - cursorS, piece.endS - cursorS));
+    if (!remaining.length) break;
+    // Everything left fits one request: send the rest of the recording as it is.
+    if (totalFrames - cursor <= MAX_BATCH_FRAMES && windowsIn(clip(remaining, cursor, totalFrames)) <= PLANNED_WINDOWS) {
+      add(cursor, totalFrames, remaining);
+      break;
+    }
+    const start = Math.max(cursor, Math.floor(remaining[0].startS * SPEECH_RATE));
+    const startS = start / SPEECH_RATE;
+    const limit = Math.min(totalFrames, start + MAX_BATCH_FRAMES);
+    const limitS = limit / SPEECH_RATE;
+    // The window budget ends where the first piece that would exceed it starts.
+    let budgetS = limitS;
+    let windows = 0;
+    for (const piece of remaining) {
+      const fromS = Math.max(piece.startS, startS);
+      if (fromS >= limitS) break;
+      const toS = Math.min(piece.endS, limitS);
+      if (noSamples(fromS - startS, toS - startS)) continue;
+      windows += windowCount(fromS - startS, toS - startS);
+      if (windows > PLANNED_WINDOWS) {
+        budgetS = fromS;
+        break;
+      }
+    }
+    if (windows <= PLANNED_WINDOWS && remaining.every((piece) => piece.endS <= limitS)) {
+      const lastS = Math.max(...remaining.map((piece) => piece.endS));
+      add(start, totalFrames <= limit ? totalFrames : Math.min(limit, Math.ceil(lastS * SPEECH_RATE)), remaining);
+      break;
+    }
+    let cut;
+    for (const union of [turnUnion, spanUnion]) {
+      for (let i = boundaries.length - 1; i >= 0 && cut === undefined; i--) {
+        const t = boundaries[i];
+        if (t > budgetS) continue;
+        if (Math.round(t * SPEECH_RATE) <= start) break;
+        if (!strictlyInside(union, t)) cut = t;
+      }
+      if (cut !== undefined) break;
+    }
+    const end = Math.min(limit, Math.max(start + 1, Math.round((cut ?? budgetS) * SPEECH_RATE)));
+    add(start, end, remaining);
+    cursor = end;
+  }
+  return batches;
+}
+
+/** A 16-bit mono 16 kHz WAV header for `frames` frames. @param {number} frames */
+export function wavHeader(frames) {
+  const header = Buffer.alloc(44);
+  header.write("RIFF", 0);
+  header.writeUInt32LE(36 + frames * 2, 4);
+  header.write("WAVEfmt ", 8);
+  header.writeUInt32LE(16, 16);
+  header.writeUInt16LE(1, 20); // PCM
+  header.writeUInt16LE(1, 22); // mono
+  header.writeUInt32LE(SPEECH_RATE, 24);
+  header.writeUInt32LE(SPEECH_RATE * 2, 28);
+  header.writeUInt16LE(2, 32);
+  header.writeUInt16LE(16, 34);
+  header.write("data", 36);
+  header.writeUInt32LE(frames * 2, 40);
+  return header;
+}
+
+/** One chunk of the extracted agent audio as a WAV upload. @param {import("node:fs/promises").FileHandle} file @param {number} startFrame @param {number} endFrame */
+async function readWav(file, startFrame, endFrame) {
+  const data = Buffer.alloc((endFrame - startFrame) * 2);
+  for (let offset = 0; offset < data.length;) {
+    const { bytesRead } = await file.read(data, offset, data.length - offset, startFrame * 2 + offset);
+    if (!bytesRead) throw new JobFailure("audio-unreadable", "Agent audio ended early");
+    offset += bytesRead;
+  }
+  return new Blob([wavHeader(endFrame - startFrame), data], { type: "audio/wav" });
+}
+
+/** The request timeout for a batch with this many seconds of speech (see BATCH_TIMEOUT_FLOOR_MS). @param {number} speechSeconds */
+export function batchTimeoutMs(speechSeconds) {
+  return Math.min(BATCH_TIMEOUT_CEILING_MS, BATCH_TIMEOUT_FLOOR_MS + Math.ceil(speechSeconds) * BATCH_TIMEOUT_PER_SPEECH_SECOND_MS);
+}
+
+/** Sonda's error `detail`, read from at most 4 KiB of the body, without control characters and bounded. @param {Response} response */
+async function errorDetail(response) {
   try {
-    return await readProfile(sonda, signal);
-  } catch (error) {
-    if (signal.aborted) throw error;
-    throw new InfraFailure("scorer-unavailable", `Sonda is not ready: ${describeError(error)}`);
+    const reader = response.body?.getReader();
+    if (!reader) return undefined;
+    const chunks = [];
+    let size = 0;
+    for (let next = await reader.read(); !next.done && size < 4096; next = await reader.read()) {
+      chunks.push(next.value);
+      size += next.value.length;
+    }
+    await reader.cancel();
+    const detail = JSON.parse(Buffer.concat(chunks).toString("utf8"))?.detail;
+    return typeof detail === "string" ? detail.replace(/[\u0000-\u001f\u007f]+/g, " ").slice(0, 160) : undefined;
+  } catch {
+    return undefined;
   }
 }
 
-/** @param {URL} sonda @param {string} profileVersion @param {string} clip @param {AbortSignal} signal */
-async function rateClip(sonda, profileVersion, clip, signal) {
+/**
+ * POST one batch: the WAV in `file` (Sonda requires a file name) and the
+ * manifest, whose keys Sonda checks strictly (deny_unknown_fields).
+ * @param {URL} sonda @param {Blob} wav @param {object} manifest @param {AbortSignal} signal @param {number} timeoutMs
+ */
+async function postBatch(sonda, wav, manifest, signal, timeoutMs) {
+  const body = new FormData();
+  body.set("file", wav, "agent.wav");
+  body.set("manifest", JSON.stringify(manifest));
+  const response = await fetch(new URL(BATCH_PATH, sonda), {
+    method: "POST", body, redirect: "error", signal: AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)]),
+  });
+  if (!response.ok) throw new HttpError(response.status, await errorDetail(response));
+  return response.json();
+}
+
+/** Whether a batch response has the contract this worker reads. @param {any} report */
+function isBatchReport(report) {
+  return report?.schema_version === BATCH_SCHEMA && report.model === BATCH_MODEL && report.agent_channel === 0
+    && (report.device === null || report.device === "cuda" || report.device === "cpu")
+    && typeof report.turns === "object" && report.turns !== null && !Array.isArray(report.turns);
+}
+
+/**
+ * One turn's 0-10 score from a batch response, looked up by its id: null for
+ * no speech, and for a turn Sonda left out or scored with anything but a
+ * finite 0-100 naturalness_score — never a default (#217).
+ * @param {Record<string, any>} turns @param {string} id
+ */
+export function turnScore(turns, id) {
+  const entry = Object.hasOwn(turns, id) ? turns[id] : undefined;
+  const score = entry?.naturalness_score;
+  if (entry?.status !== "ok" || !finite(score) || score < 0 || score > 100) return null;
+  return toTenPointScale(score);
+}
+
+/**
+ * A turn's score from its parts (one per chunk it was sent in), weighted by the
+ * seconds of speech sent in each; parts without a score carry no weight, and a
+ * turn with no scored part is null.
+ * @param {Array<{ score: number | null; seconds: number }>} parts
+ */
+export function combineParts(parts) {
+  let weighted = 0;
+  let seconds = 0;
+  for (const part of parts) {
+    if (part.score === null || !(part.seconds > 0)) continue;
+    weighted += part.score * part.seconds;
+    seconds += part.seconds;
+  }
+  return seconds ? Math.round(weighted / seconds * 1000) / 1000 : null;
+}
+
+/**
+ * Send one planned batch. Turn ids are the turns' indexes in the claim: unique,
+ * well under Sonda's 128-byte limit, and how the answer is mapped back.
+ * @param {URL} sonda @param {Blob} wav @param {BatchTurn[]} turns @param {AbortSignal} signal
+ * @param {(speechSeconds: number) => number} timeout
+ */
+async function scoreBatch(sonda, wav, turns, signal, timeout) {
+  const manifest = {
+    agent_channel: 0,
+    turns: turns.map((turn) => ({ turn_id: turn.index, speech_spans: turn.spans })),
+  };
   try {
-    const body = new FormData();
-    body.set("file", await openAsBlob(clip, { type: "audio/wav" }), "agent.wav");
-    const created = await request(sonda, `/v1/evaluations?profile=${PROFILE}`, { method: "POST", body }, signal);
-    const { result_url: resultPath } = await created.json();
-    if (typeof resultPath !== "string" || !/^\/v1\/evaluations\/[\w-]+$/.test(resultPath)) {
-      throw new JobFailure("invalid-score", "Unexpected Sonda poll route");
+    const report = await postBatch(sonda, wav, manifest, signal, timeout(turns.reduce((total, turn) => total + turn.seconds, 0)));
+    if (!isBatchReport(report)) {
+      throw new InfraFailure("scorer-unavailable", `Sonda's batch response is not schema ${BATCH_SCHEMA} from ${BATCH_MODEL}`);
     }
-    const deadline = Date.now() + 10 * 60_000;
-    while (Date.now() < deadline) {
-      const response = await request(sonda, resultPath, {}, signal);
-      const { status, report } = await response.json();
-      if (status === "completed") {
-        if (report?.profile_id !== PROFILE || report.profile_version !== profileVersion) {
-          throw new JobFailure("profile-mismatch", "Unexpected Sonda profile in report");
-        }
-        const naturalness = report.overall?.perspectives?.naturalness;
-        if (naturalness?.score === null) return { score: null, seconds: 0 };
-        if (!finite(naturalness?.scored_duration_sec) || naturalness.scored_duration_sec <= 0) {
-          throw new JobFailure("invalid-score", "Invalid Sonda naturalness result");
-        }
-        return { score: toTenPointScale(naturalness?.score), seconds: naturalness.scored_duration_sec };
-      }
-      if (status !== "queued" && status !== "running") throw new JobFailure("scorer-rejected", "Sonda could not score the clip");
-      await delay(1500, undefined, { signal });
-    }
-    throw new InfraFailure("scorer-unavailable", "Sonda scoring timed out");
+    return report;
   } catch (error) {
     if (signal.aborted) throw error;
     throw sondaError(error);
@@ -352,31 +624,104 @@ async function rateClip(sonda, profileVersion, clip, signal) {
 }
 
 /**
- * @param {URL} sonda @param {string} profileVersion @param {string} source @param {0 | 1} channel
- * @param {{ startS: number; endS: number }} turn @param {string} clip @param {AbortSignal} signal
+ * Score one downloaded recording: extract its agent channel as 16 kHz mono (no
+ * user audio leaves the worker), send the planned batches and return one 0-10
+ * score or null per claimed turn, in claim order.
+ * @param {{
+ *   sonda: URL; source: string; temp: string; signal: AbortSignal;
+ *   recording: { agentChannel: 0 | 1; turns: Array<{ spans: Span[] }> };
+ *   devices: Set<string>; stats: { unexpected: number };
+ *   timeout: (speechSeconds: number) => number;
+ * }} options
  */
-async function rateTurn(sonda, profileVersion, source, channel, turn, clip, signal) {
-  let weightedScore = 0;
-  let ratedSeconds = 0;
-  for (let start = turn.startS; start < turn.endS; start += MAX_CLIP_SECONDS) {
-    const duration = Math.min(MAX_CLIP_SECONDS, turn.endS - start);
-    try {
-      await run("ffmpeg", [
-        "-nostdin", "-v", "error", "-y", "-protocol_whitelist", "file,pipe",
-        "-ss", String(start), "-i", source, "-t", String(duration), "-map", "0:a:0",
-        "-af", `pan=mono|c0=c${channel}`, "-ar", "16000", "-c:a", "pcm_s16le", clip,
-      ], { env: { PATH: process.env.PATH }, signal, timeout: 60_000 });
-    } catch (error) {
-      if (signal.aborted) throw error;
-      throw new JobFailure("audio-unreadable", `FFmpeg could not cut the agent clip: ${describeError(error)}`);
-    }
-    const rating = await rateClip(sonda, profileVersion, clip, signal);
-    if (rating.score !== null) {
-      weightedScore += rating.score * rating.seconds;
-      ratedSeconds += rating.seconds;
-    }
+async function scoreRecording({ sonda, source, temp, signal, recording, devices, stats, timeout }) {
+  const pcm = join(temp, "agent.pcm");
+  try {
+    await run("ffmpeg", [
+      "-nostdin", "-v", "error", "-y", "-protocol_whitelist", "file,pipe", "-i", source, "-map", "0:a:0",
+      "-af", `pan=mono|c0=c${recording.agentChannel}`, "-ar", String(SPEECH_RATE), "-f", "s16le", "-c:a", "pcm_s16le", pcm,
+    ], { env: { PATH: process.env.PATH }, signal, timeout: 5 * 60_000 });
+  } catch (error) {
+    if (signal.aborted) throw error;
+    throw new JobFailure("audio-unreadable", `FFmpeg could not extract the agent channel: ${describeError(error)}`);
   }
-  return ratedSeconds ? Math.round(weightedScore / ratedSeconds * 100) / 100 : null;
+  const totalFrames = Math.floor((await stat(pcm)).size / 2);
+  if (!totalFrames) throw new JobFailure("audio-unreadable", "The recording has no audio on the agent channel");
+  /** @type {Array<Array<{ score: number | null; seconds: number }>>} */
+  const parts = recording.turns.map(() => []);
+  const file = await open(pcm, "r");
+  try {
+    for (const batch of planBatches(recording.turns, totalFrames)) {
+      const report = await scoreBatch(sonda, await readWav(file, batch.startFrame, batch.endFrame), batch.turns, signal, timeout);
+      if (report.device) devices.add(report.device);
+      for (const turn of batch.turns) {
+        const id = String(turn.index);
+        const score = turnScore(report.turns, id);
+        if (score === null && report.turns[id]?.status !== "no_speech") stats.unexpected++;
+        parts[turn.index].push({ score, seconds: turn.seconds });
+      }
+    }
+  } finally {
+    await file.close();
+  }
+  return parts.map(combineParts);
+}
+
+/**
+ * The scorer behind a job's scores, stored with them: batch UTMOS through
+ * Sonda, the response contract read, the device Sonda reported (null when it
+ * ran no model, "mixed" when chunks differed) and SONDA_VERSION when set.
+ * @param {Set<string>} devices @param {string} [sondaVersion]
+ */
+export function scorerFor(devices, sondaVersion) {
+  const device = devices.size > 1 ? "mixed" : devices.size ? [...devices][0] : null;
+  return { id: SCORER_ID, schemaVersion: BATCH_SCHEMA, model: BATCH_MODEL, device, ...(sondaVersion ? { sondaVersion } : {}) };
+}
+
+/** A one-second 220 Hz tone: the readiness probe's clip (digital silence is a degenerate UTMOS input). */
+function probeClip() {
+  const frames = SPEECH_RATE;
+  const pcm = Buffer.alloc(frames * 2);
+  for (let i = 0; i < frames; i++) pcm.writeInt16LE(Math.round(3000 * Math.sin(2 * Math.PI * 220 * i / SPEECH_RATE)), i * 2);
+  return new Blob([wavHeader(frames), pcm], { type: "audio/wav" });
+}
+
+/**
+ * Whether Sonda can score, checked before claiming so an outage never takes
+ * work from the queue. Every check reads `/health`. With `probe` (at startup
+ * and after an outage, not before every claim) it also requires the batch
+ * route in this Sonda build's OpenAPI document and scores a one-second probe
+ * clip, which loads utmos.pt: `/health` stays green when the model cannot
+ * load. `busyIsReady` (the deploy check) accepts a 503 from the probe — the
+ * route answered and its one slot is in use. Resolves the probe's device;
+ * rejects with InfraFailure("scorer-unavailable").
+ * @param {URL} sonda @param {AbortSignal} signal
+ * @param {{ probe?: boolean; busyIsReady?: boolean }} [options]
+ * @returns {Promise<{ device?: string | null }>}
+ */
+export async function sondaReady(sonda, signal, { probe = true, busyIsReady = false } = {}) {
+  try {
+    const health = await (await request(sonda, "/health", {}, signal, 5000)).json();
+    if (health?.status !== "ok" || health.service !== "sonda") throw new Error("/health did not answer as Sonda");
+    if (!probe) return {};
+    const spec = await (await request(sonda, "/openapi.json", {}, signal, 5000)).json();
+    if (!spec?.paths?.[BATCH_PATH]?.post) throw new Error("This Sonda build has no UTMOS batch endpoint");
+    let report;
+    try {
+      report = await postBatch(sonda, probeClip(), {
+        agent_channel: 0, turns: [{ turn_id: 0, speech_spans: [{ start_s: 0, end_s: 1 }] }],
+      }, signal, BATCH_TIMEOUT_FLOOR_MS);
+    } catch (error) {
+      if (busyIsReady && error instanceof HttpError && error.status === 503) return {};
+      throw error;
+    }
+    if (!isBatchReport(report)) throw new Error(`The probe batch response is not schema ${BATCH_SCHEMA} from ${BATCH_MODEL}`);
+    if (turnScore(report.turns, "0") === null) throw new Error("The probe batch returned no UTMOS score");
+    return { device: report.device };
+  } catch (error) {
+    if (signal.aborted) throw error;
+    throw new InfraFailure("scorer-unavailable", `Sonda is not ready: ${describeError(error)}`);
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -388,13 +733,13 @@ async function rateTurn(sonda, profileVersion, source, channel, turn, clip, sign
  * reported once the lease is lost.
  * @param {{
  *   vox: URL; sonda: URL; auth: Record<string, string>; claim: any; stop: AbortSignal;
- *   profile: { version: string }; log?: (line: string) => void;
- *   renewIntervalMs?: number; renewRetryMs?: number;
+ *   sondaVersion?: string; log?: (line: string) => void;
+ *   renewIntervalMs?: number; renewRetryMs?: number; batchTimeout?: (speechSeconds: number) => number;
  * }} options
  * @returns {Promise<{ outcome: "completed" | "failed" | "released" | "lease-lost"; reason?: string }>}
  */
-export async function work({ vox, sonda, auth, claim, stop, profile, log = console.error,
-  renewIntervalMs = RENEW_INTERVAL_MS, renewRetryMs = RENEW_RETRY_MS }) {
+export async function work({ vox, sonda, auth, claim, stop, sondaVersion, log = console.error,
+  renewIntervalMs = RENEW_INTERVAL_MS, renewRetryMs = RENEW_RETRY_MS, batchTimeout = batchTimeoutMs }) {
   const lease = new AbortController();
   const jobTimeout = AbortSignal.timeout(JOB_TIMEOUT_MS);
   const signal = AbortSignal.any([stop, lease.signal, jobTimeout]);
@@ -422,17 +767,18 @@ export async function work({ vox, sonda, auth, claim, stop, profile, log = conso
     temp = await mkdtemp(join(tmpdir(), "vox-naturalness-"));
     validateClaim(claim);
     const scores = [];
+    /** @type {Set<string>} */
+    const devices = new Set();
+    const stats = { unexpected: 0 };
     for (const [index, recording] of claim.recordings.entries()) {
       const source = join(temp, "source");
       await downloadRecording(vox, `${jobPath}/recordings/${index}`, recording, source, headers, signal);
-      const turns = [];
-      for (const turn of recording.turns) {
-        turns.push(await rateTurn(sonda, profile.version, source, recording.agentChannel, turn, join(temp, "turn.wav"), signal));
-      }
-      scores.push(turns);
+      scores.push(await scoreRecording({ sonda, source, temp, signal, recording, devices, stats, timeout: batchTimeout }));
     }
     signal.throwIfAborted();
-    await report({ profileVersion: profile.version, scores }).catch((error) => {
+    if (stats.unexpected) log(`[vox-eval-sondad] Result ${claim.id}: Sonda returned no valid score for ${stats.unexpected} turn part(s); they count as unrated`);
+    if (devices.has("cpu")) log(`[vox-eval-sondad] Result ${claim.id}: Sonda ran UTMOS on the CPU, not CUDA`);
+    await report({ scorer: scorerFor(devices, sondaVersion), scores }).catch((error) => {
       if (error instanceof HttpError && (error.status === 409 || error.status === 401)) throw new LeaseLost(`Completion: ${error.message}`);
       if (error instanceof HttpError && error.status === 400) throw new JobFailure("invalid-score", "Core refused the scores");
       throw error;
@@ -466,22 +812,33 @@ export async function work({ vox, sonda, auth, claim, stop, profile, log = conso
  * One turn of the loop: claim only when Sonda is ready, score what was
  * claimed, and return how long to wait before the next turn. Sonda outages,
  * claim errors and released jobs back off exponentially up to five minutes.
+ * Sonda's batch route and model are verified with a probe at startup and
+ * again after Sonda was unavailable (`state.sondaVerified`); before other
+ * claims only its `/health` is read.
  * @param {{
  *   vox: URL; sonda: URL; auth: Record<string, string>; stop: AbortSignal;
- *   state: { failures: number; sondaReady?: boolean }; log?: (line: string) => void;
- *   ready?: (sonda: URL, signal: AbortSignal) => Promise<{ version: string }>;
- *   renewIntervalMs?: number; renewRetryMs?: number;
+ *   state: { failures: number; sondaReady?: boolean; sondaVerified?: boolean }; log?: (line: string) => void;
+ *   ready?: (sonda: URL, signal: AbortSignal, options: { probe: boolean }) => Promise<{ device?: string | null }>;
+ *   sondaVersion?: string; renewIntervalMs?: number; renewRetryMs?: number;
+ *   batchTimeout?: (speechSeconds: number) => number;
  * }} options
  */
-export async function poll({ vox, sonda, auth, stop, state, log = console.error, ready = sondaReady, ...timing }) {
+export async function poll({ vox, sonda, auth, stop, state, log = console.error, ready = sondaReady, ...options }) {
   const backoff = () => Math.min(MAX_BACKOFF_MS, IDLE_DELAY_MS * 2 ** state.failures++);
-  let profile;
+  const probe = !state.sondaVerified;
   try {
-    profile = await ready(sonda, stop);
+    const { device } = await ready(sonda, stop, { probe });
+    if (probe) {
+      state.sondaVerified = true;
+      if (device === "cpu") {
+        log("[vox-eval-sondad] Sonda scored the probe on the CPU, not CUDA: check --gpus all --pid=host and 5 GiB free on GPU 0");
+      }
+    }
   } catch (error) {
     if (stop.aborted) return 0;
     if (state.sondaReady !== false) log(`[vox-eval-sondad] Not claiming work: ${describeError(error)}`);
     state.sondaReady = false;
+    state.sondaVerified = false;
     return backoff();
   }
   if (state.sondaReady === false) log("[vox-eval-sondad] Sonda is ready; claiming work again");
@@ -504,8 +861,11 @@ export async function poll({ vox, sonda, auth, stop, state, log = console.error,
     log("[vox-eval-sondad] Core returned a malformed claim");
     return backoff();
   }
-  const { outcome } = await work({ vox, sonda, auth, claim, stop, profile, log, ...timing });
-  if (outcome === "released") return backoff();
+  const { outcome, reason } = await work({ vox, sonda, auth, claim, stop, log, ...options });
+  if (outcome === "released") {
+    if (reason === "scorer-unavailable") state.sondaVerified = false;
+    return backoff();
+  }
   state.failures = 0;
   return 0;
 }
@@ -519,13 +879,17 @@ async function main() {
     throw new Error("VOX_SERVER must use HTTPS outside loopback");
   }
   await checkSondaUrl(sonda);
+  const sondaVersion = process.env.SONDA_VERSION || undefined;
+  if (sondaVersion && !SONDA_VERSION_PATTERN.test(sondaVersion)) {
+    throw new Error("SONDA_VERSION must be an image reference, tag or version (letters, digits and . _ : / @ + -, up to 200)");
+  }
   const headers = { Authorization: `Bearer ${token}` };
   const stop = new AbortController();
   if (process.argv[2] === "--check" && process.argv.length === 3) {
     const response = await request(vox, `${VOX_JOB_PATH}/ready`, { headers }, stop.signal, 5000)
       .catch((error) => { throw new Error(`Core readiness check failed: ${describeError(error)}`); });
     if (response.status !== 204) throw new Error("Core did not return the scorer readiness response");
-    await sondaReady(sonda, stop.signal)
+    await sondaReady(sonda, stop.signal, { probe: true, busyIsReady: true })
       .catch((error) => { throw new Error(`Sonda readiness check failed: ${describeError(error)}`); });
     return;
   }
@@ -534,7 +898,7 @@ async function main() {
   process.once("SIGINT", () => stop.abort());
   const state = { failures: 0 };
   while (!stop.signal.aborted) {
-    const wait = await poll({ vox, sonda, auth: headers, stop: stop.signal, state });
+    const wait = await poll({ vox, sonda, auth: headers, stop: stop.signal, state, sondaVersion });
     if (wait) await delay(wait, undefined, { signal: stop.signal }).catch(() => {});
   }
 }

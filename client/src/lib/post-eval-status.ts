@@ -1,4 +1,4 @@
-import type { VoiceNaturalness } from "@shared/voice-naturalness";
+import type { VoiceNaturalness, VoiceScorer } from "@shared/voice-naturalness";
 
 /** How long a finished job's page keeps polling for artifacts and scoring. */
 export const POST_COMPLETION_POLL_MS = 30 * 60_000;
@@ -39,4 +39,16 @@ export function voiceStatusText(voice: VoiceNaturalness): string {
   if (voice.stalled) return "Queued again: the previous scoring attempt stopped responding";
   if (voice.fleet === "offline") return "Queued; no Post-Eval worker is online right now";
   return "Queued for scoring";
+}
+
+/**
+ * The scorer behind a score, shown quietly beneath it: the model, the scoring
+ * method's id (scores from different ids are not comparable) and the device
+ * Sonda ran UTMOS on. Results stored before the scorer was recorded have none.
+ */
+export function scorerText(scorer: VoiceScorer | undefined): string | null {
+  if (!scorer) return null;
+  const device = scorer.device === "cuda" ? "CUDA" : scorer.device === "cpu" ? "CPU"
+    : scorer.device === "mixed" ? "CUDA and CPU" : null;
+  return [scorer.model, scorer.id, device].filter(Boolean).join(" · ");
 }

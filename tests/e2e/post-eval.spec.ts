@@ -3,7 +3,8 @@ import { test, expect, type Page } from "@playwright/test";
 /**
  * Post-Eval in the console: how a job page describes agent voice naturalness
  * scoring that is waiting (never "in progress" for a claim that stopped
- * renewing), and the admin's Retry failed action on the Post-Eval page.
+ * renewing), the scorer shown with a completed score, and the admin's Retry
+ * failed action on the Post-Eval page.
  */
 
 const BASE = "http://localhost:5000";
@@ -77,6 +78,29 @@ test("an admin requeues failed scoring jobs from the Post-Eval page", async ({ p
     await expect(page.getByText(/^Requeued \d+ scoring jobs?$/).first()).toBeVisible();
     const { rows: [row] } = await pool.query("SELECT status, attempts FROM eval_voice_jobs WHERE eval_result_id = $1", [resultId]);
     expect(row).toEqual({ status: "queued", attempts: 0 });
+  } finally {
+    await pool.query("DELETE FROM eval_jobs WHERE id = $1", [jobId]);
+  }
+});
+
+test("a completed score names the scorer that produced it, beneath the score", async ({ page }) => {
+  test.skip(!process.env.DATABASE_URL, "needs the dev DB");
+  test.setTimeout(60_000);
+  const { pool, jobId, resultId } = await seed({ status: "completed", attempts: 1 });
+  try {
+    const scorer = { id: "sonda-utmos-batch-v1", schemaVersion: "1.0", model: "UTMOS22 Strong", device: "cuda",
+      sondaVersion: "ghcr.io/agora-build/sonda:v3.1.0-cuda" };
+    await pool.query("UPDATE eval_voice_jobs SET result = $2 WHERE eval_result_id = $1", [resultId, JSON.stringify({
+      score: 7.4, ratedTurns: 1, eligibleTurns: 1, scorer,
+      recordings: [{ file: "recordings/session.wav", turns: [{ id: "t0", startS: 1, endS: 2, score: 7.4 }] }],
+    })]);
+    await login(page);
+    await page.goto(`${BASE}/console/eval-jobs/${jobId}`);
+    await expect(page.getByText("1 of 1 agent turns rated by UTMOS")).toBeVisible();
+    await expect(page.getByText("7.4 / 10").first()).toBeVisible();
+    const line = page.getByTestId("voice-scorer");
+    await expect(line).toHaveText("UTMOS22 Strong · sonda-utmos-batch-v1 · CUDA");
+    await expect(line).toHaveAttribute("title", "Sonda ghcr.io/agora-build/sonda:v3.1.0-cuda");
   } finally {
     await pool.query("DELETE FROM eval_jobs WHERE id = $1", [jobId]);
   }

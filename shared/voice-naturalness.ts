@@ -8,8 +8,8 @@ const turn = z.object({
   // The turn's agent speech, bounded by its first and last agent span.
   startS: seconds,
   endS: seconds,
-  // The agent speech spans themselves. A turn's weight in the recording score
-  // is their total duration (see agentSpeechSeconds).
+  // The agent speech spans themselves: what the worker sends Sonda to score,
+  // and a turn's weight in the recording score (see agentSpeechSeconds).
   spans: z.array(span).min(1).max(500),
 }).refine((value) => value.endS > value.startS);
 
@@ -29,14 +29,42 @@ export const voiceInputsSchema = z.array(z.object({
 export type VoiceInputs = z.infer<typeof voiceInputsSchema>;
 type VoiceTurn = VoiceInputs[number]["turns"][number];
 
-/** Seconds of agent speech in a turn: the audio the scorer rates. */
+/**
+ * Seconds of agent speech in a turn: the audio the scorer rates. Touching or
+ * overlapping spans count once, as Sonda merges them before scoring.
+ */
 export function agentSpeechSeconds(turn: Pick<VoiceTurn, "spans">): number {
-  return turn.spans.reduce((total, item) => total + (item.endS - item.startS), 0);
+  let total = 0;
+  let reachedS = -Infinity;
+  for (const item of [...turn.spans].sort((a, b) => a.startS - b.startS)) {
+    total += Math.max(0, item.endS - Math.max(item.startS, reachedS));
+    reachedS = Math.max(reachedS, item.endS);
+  }
+  return total;
 }
+
+/**
+ * The scorer behind stored scores. Agent voice naturalness is scored by
+ * Sonda's batch UTMOS endpoint (`POST /v1/acoustics/utmos/batch`) on the
+ * turns' speech spans; its numbers are not comparable with the per-turn
+ * evaluations it replaced, so a change of method gets a new id. `device` is
+ * what Sonda reported running UTMOS on (null when no model ran, "mixed" when
+ * a long recording's chunks differed); `sondaVersion` is the deployment's
+ * SONDA_VERSION, typically the Sonda image reference.
+ */
+export const VOICE_SCORER_ID = "sonda-utmos-batch-v1";
+export const voiceScorerSchema = z.object({
+  id: z.literal(VOICE_SCORER_ID),
+  schemaVersion: z.string().regex(/^\d{1,4}(\.\d{1,4}){0,3}$/),
+  model: z.string().min(1).max(64).regex(/^[\x20-\x7e]+$/),
+  device: z.enum(["cuda", "cpu", "mixed"]).nullable(),
+  sondaVersion: z.string().regex(/^[A-Za-z0-9][A-Za-z0-9._:/@+-]{0,199}$/).optional(),
+}).strict();
+export type VoiceScorer = z.infer<typeof voiceScorerSchema>;
 
 /** One 0-10 score (or null when the scorer rated nothing) per input turn, per recording. */
 export const voiceCompletionSchema = z.object({
-  profileVersion: z.string().min(1).max(100),
+  scorer: voiceScorerSchema,
   scores: z.array(z.array(z.number().finite().min(0).max(10).nullable())),
 }).strict();
 
@@ -46,7 +74,7 @@ export const voiceCompletionSchema = z.object({
  */
 export const VOICE_FAILURE_REASONS = [
   "invalid-input", "recording-unavailable", "recording-mismatch", "audio-unreadable",
-  "scorer-rejected", "profile-mismatch", "invalid-score",
+  "scorer-rejected", "invalid-score",
 ] as const;
 export const voiceFailureSchema = z.object({
   failed: z.literal(true),
@@ -78,7 +106,7 @@ export interface VoiceNaturalness {
     score: number | null;
     ratedTurns: number;
     eligibleTurns: number;
-    profileVersion: string;
+    scorer: VoiceScorer;
     recordings: Array<{
       file: string;
       turns: Array<Pick<VoiceTurn, "id" | "startS" | "endS"> & { score: number | null }>;

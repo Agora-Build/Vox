@@ -35,6 +35,8 @@ describe.skipIf(!process.env.DATABASE_URL)("voice naturalness queue", () => {
   let workerId: number;
   const recordingId = `sha256:${"0".repeat(64)}`;
   const sourceFile = "recordings/input.wav";
+  const scorer = { id: "sonda-utmos-batch-v1", schemaVersion: "1.0", model: "UTMOS22 Strong", device: "cuda",
+    sondaVersion: `ghcr.io/agora-build/sonda@sha256:${"c".repeat(64)}` } as const;
   const claimPath = "/api/vox-eval-sondad/jobs/claim";
   const fleetPath = "/api/post-eval/workers";
   const adminPath = "/api/admin/post-eval/workers";
@@ -142,11 +144,17 @@ describe.skipIf(!process.env.DATABASE_URL)("voice naturalness queue", () => {
     const second = await (await fetch(base + claimPath, { method: "POST", headers: otherAuth })).json();
     expect(second.lease).not.toBe(first.lease);
     expect((await fetch(`${base}${workPath}/recordings/0`, { headers: firstHeaders })).status).toBe(409);
-    const complete = (scores: unknown, lease: string, headers = otherAuth) => fetch(`${base}${workPath}/complete`, {
+    const send = (body: object, lease: string, headers = otherAuth) => fetch(`${base}${workPath}/complete`, {
       method: "POST", headers: { ...headers, "X-Vox-Voice-Lease": lease, "Content-Type": "application/json" },
-      body: JSON.stringify({ profileVersion: "1.0.0", scores }),
+      body: JSON.stringify(body),
     });
+    const complete = (scores: unknown, lease: string, headers = otherAuth) => send({ scorer, scores }, lease, headers);
     expect((await complete([[7, 11]], second.lease)).status).toBe(400); // scores are 0-10
+    // Only the batch scorer's scores are accepted: per-turn profile scores are not comparable.
+    expect((await send({ profileVersion: "1.0.0", scores: [[7, 9]] }, second.lease)).status).toBe(400);
+    expect((await send({ scorer: { ...scorer, id: "sonda-per-turn" }, scores: [[7, 9]] }, second.lease)).status).toBe(400);
+    expect((await send({ scorer: { ...scorer, device: "tpu" }, scores: [[7, 9]] }, second.lease)).status).toBe(400);
+    expect((await send({ scorer: { ...scorer, sondaVersion: "bad version" }, scores: [[7, 9]] }, second.lease)).status).toBe(400);
     expect((await complete([[7, 9]], first.lease)).status).toBe(409);
     expect((await complete([[7, 9]], second.lease, auth)).status).toBe(409);
     expect((await complete([[7]], second.lease)).status).toBe(400);
@@ -157,7 +165,7 @@ describe.skipIf(!process.env.DATABASE_URL)("voice naturalness queue", () => {
     const third = await (await fetch(base + claimPath, { method: "POST", headers: rotatedAuth })).json();
     expect((await complete([[7, 9]], third.lease, rotatedAuth)).status).toBe(204);
     expect(await getVoiceNaturalness(resultId)).toMatchObject({
-      status: "completed", result: { score: 7.67, ratedTurns: 2, eligibleTurns: 2, profileVersion: "1.0.0" },
+      status: "completed", result: { score: 7.67, ratedTurns: 2, eligibleTurns: 2, scorer },
     });
     expect((await manage("PATCH", `${adminPath}/${other.id}`, admin, { action: "revoke" })).status).toBe(204);
     expect((await fetch(base + ready, { headers: rotatedAuth })).status).toBe(401);
@@ -244,12 +252,15 @@ describe.skipIf(!process.env.DATABASE_URL)("voice naturalness queue", () => {
     const inputs = [{ name: "a.wav", key: "k", size: 3, recordingId, agentChannel: 1,
       turns: [turn("t0", [[1, 2], [5, 6]]), turn("t1", [[10, 12]]), turn("t2", [[20, 21]])] }];
     // 2 s of speech at 4 and 2 s at 10 → 7.0 (bounding spans of 5 s and 2 s would give 5.71); the unrated turn has no weight.
-    expect(summarizeNaturalness(inputs, { profileVersion: "1", scores: [[4, 10, null]] })).toMatchObject({
-      score: 7, ratedTurns: 2, eligibleTurns: 3,
+    expect(summarizeNaturalness(inputs, { scorer, scores: [[4, 10, null]] })).toMatchObject({
+      score: 7, ratedTurns: 2, eligibleTurns: 3, scorer,
       recordings: [{ file: "a.wav", turns: [{ id: "t0", startS: 1, endS: 6, score: 4 }, { id: "t1", score: 10 }, { id: "t2", score: null }] }],
     });
-    expect(summarizeNaturalness(inputs, { profileVersion: "1", scores: [[null, null, null]] })?.score).toBeNull();
-    expect(summarizeNaturalness(inputs, { profileVersion: "1", scores: [[4, 10]] })).toBeNull();
+    expect(summarizeNaturalness(inputs, { scorer, scores: [[null, null, null]] })?.score).toBeNull();
+    expect(summarizeNaturalness(inputs, { scorer, scores: [[4, 10]] })).toBeNull();
+    // Overlapping spans count once, as Sonda merges them: 1-3 and 2-4 are 3 s, not 4 s → (4·3 + 10·2) / 5 = 6.4.
+    const overlapping = [{ ...inputs[0], turns: [turn("t0", [[1, 3], [2, 4]]), turn("t1", [[10, 12]])] }];
+    expect(summarizeNaturalness(overlapping, { scorer, scores: [[4, 10]] })?.score).toBe(6.4);
   });
 
   it("releases an infrastructure failure without spending an attempt, and validates the reason", async () => {

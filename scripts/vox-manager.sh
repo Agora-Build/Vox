@@ -635,12 +635,15 @@ deploy_sondad() (
     valid_image_version "$version" || core_error 'VOX_SONDAD_VERSION must be a Docker image tag or sha256 manifest digest.'
     network=${config[VOX_SONDAD_NETWORK]:-host}
     [[ "$network" =~ ^[a-zA-Z0-9][a-zA-Z0-9_.-]*$ ]] || core_error 'VOX_SONDAD_NETWORK must be a Docker network name.'
+    # Optional: the Sonda the worker scores with (for example its image digest), stored with every score.
+    [[ -z ${config[SONDA_VERSION]:-} || ${config[SONDA_VERSION]} =~ ^[A-Za-z0-9][A-Za-z0-9._:/@+-]{0,199}$ ]] \
+        || core_error 'SONDA_VERSION must be an image reference, tag or version (letters, digits and . _ : / @ + -).'
     command -v docker >/dev/null || core_error 'Docker is required to deploy the naturalness scorer.'
     docker network inspect -- "$network" >/dev/null || core_error "Check the scorer's Docker network $network before deploying."
     find_deployed_service "$component" "ghcr.io/agora-build/$component" || core_error 'Could not identify the existing scorer container.'
     pull_service_image "ghcr.io/agora-build/$component" "$version" || core_error 'Could not pull and verify the scorer image.'
     docker run --rm --pull=never --network "$network" --env-file "$file" "$pinned_service_image" --check \
-        || core_error 'Scorer preflight failed. Check the Core token, Core schema, and Sonda profile.'
+        || core_error "Scorer preflight failed. Check the Core token, Core schema, and Sonda's UTMOS batch endpoint and model."
     printf 'Preparing %s on %s\n' "$service_image" "$network"
     replace_service "$component" "$deployed_id" unless-stopped sondad_ready 60 true true \
         --network "$network" --env-file "$file" "$pinned_service_image"

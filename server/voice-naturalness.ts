@@ -79,9 +79,10 @@ export async function getVoiceNaturalness(resultId: number): Promise<VoiceNatura
 
 /**
  * The recording score is the mean of the turn scores weighted by each turn's
- * agent speech duration (the sum of its agent spans, not the span between its
+ * agent speech duration (its merged agent spans, not the span between its
  * first and last word): the audio the scorer rated. The worker combines the
- * pieces of one turn the same way, by the duration the scorer reports rating.
+ * pieces of a turn split across Sonda batches the same way, by the seconds of
+ * speech it sent in each. Unrated (null) turns carry no weight.
  */
 export function summarizeNaturalness(inputs: VoiceInputs, submission: z.infer<typeof voiceCompletionSchema>): VoiceNaturalness["result"] {
   if (submission.scores.length !== inputs.length) return null;
@@ -108,7 +109,7 @@ export function summarizeNaturalness(inputs: VoiceInputs, submission: z.infer<ty
   }
   return {
     score: scoredSeconds ? Math.round(weightedScore / scoredSeconds * 100) / 100 : null,
-    ratedTurns, eligibleTurns, profileVersion: submission.profileVersion, recordings,
+    ratedTurns, eligibleTurns, scorer: submission.scorer, recordings,
   };
 }
 
