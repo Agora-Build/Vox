@@ -189,6 +189,7 @@ describe("Core and Sonda over HTTP", () => {
     const cases: Array<[number, string, string | undefined]> = [
       [503, "InfraFailure", "storage-unavailable"], [500, "InfraFailure", "storage-unavailable"],
       [429, "InfraFailure", "storage-unavailable"], [404, "JobFailure", "recording-unavailable"],
+      [403, "JobFailure", "recording-unavailable"], // the owner's own storage refused
       [422, "JobFailure", "recording-mismatch"], [409, "LeaseLost", undefined], [401, "LeaseLost", undefined],
     ];
     for (const [code, name, reason] of cases) {

@@ -40,7 +40,9 @@ export function isBlockedAddress(ip: string): boolean {
 }
 
 /** The user's storage endpoint is one Core may not connect to. */
-export class StorageEndpointError extends Error {}
+export class StorageEndpointError extends Error {
+  override name = "StorageEndpointError";
+}
 
 /** Throws StorageEndpointError when Core may not use this storage endpoint. */
 export function checkStorageEndpoint(raw: string): void {
@@ -64,7 +66,9 @@ export function guardedLookup(
     if (err) return callback(err, [] as dns.LookupAddress[]);
     const list = addresses as dns.LookupAddress[];
     if (!allowPrivate() && list.some((a) => isBlockedAddress(a.address))) {
-      return callback(Object.assign(new Error(`storage endpoint ${hostname} resolves to an address that is not allowed`), { code: "EACCES" }), [] as dns.LookupAddress[]);
+      // A StorageEndpointError like the URL check's, so callers can tell the
+      // guard's refusal from a network failure.
+      return callback(Object.assign(new StorageEndpointError(`storage endpoint ${hostname} resolves to an address that is not allowed`), { code: "EACCES" }), [] as dns.LookupAddress[]);
     }
     if (options.all) return callback(null, list);
     return callback(null, list[0].address, list[0].family);

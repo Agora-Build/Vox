@@ -10,7 +10,7 @@ import {
   VOICE_AUDIO_LIMIT, VOICE_MAX_ATTEMPTS, type VoiceInputs, type VoiceNaturalness,
 } from "@shared/voice-naturalness";
 import { previewArtifact } from "./artifact-preview";
-import { getArtifactObjectStream } from "./s3";
+import { artifactStorageFailure, getArtifactObjectStream } from "./s3";
 import { hashToken, pool } from "./storage";
 
 const LEASE_SECONDS = 90;
@@ -250,12 +250,14 @@ export function registerVoiceNaturalnessRoutes(app: Express) {
       try {
         object = await getArtifactObjectStream(claim.owner_id, recording.key, controller.signal);
       } catch (error) {
-        // A missing object is this job's problem (counts as an attempt); any
-        // other storage failure is an outage the worker releases the job for.
-        const missing = (error as { name?: string; $metadata?: { httpStatusCode?: number } } | null)?.name === "NoSuchKey"
-          || (error as { $metadata?: { httpStatusCode?: number } } | null)?.$metadata?.httpStatusCode === 404;
-        if (!missing) console.warn(`[post-eval] Artifact storage failed for result ${claim.id}: ${(error as Error)?.name ?? "Error"}`);
-        if (!res.headersSent && !res.destroyed) res.sendStatus(missing ? 404 : 503);
+        // A missing object (404) or the owner's own storage refusing (403) is
+        // this job's problem: it counts as an attempt. Any other failure is
+        // an outage the worker releases the job for (503). See artifactStorageFailure.
+        const failure = artifactStorageFailure(error);
+        const name = (error as Error | null)?.name ?? "Error";
+        if (failure === "refused") console.warn(`[post-eval] The owner's artifact storage refused result ${claim.id}: ${name}`);
+        if (failure === "unavailable") console.warn(`[post-eval] Artifact storage failed for result ${claim.id}: ${name}`);
+        if (!res.headersSent && !res.destroyed) res.sendStatus(failure === "missing" ? 404 : failure === "refused" ? 403 : 503);
         return;
       }
       try {
