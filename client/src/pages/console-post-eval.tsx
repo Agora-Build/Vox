@@ -155,7 +155,8 @@ export default function ConsolePostEval({ isAdmin, userId }: { isAdmin: boolean;
           <CardTitle>Agent voice naturalness queue</CardTitle>
           <CardDescription>
             A job fails after three attempts that fail on its own recording. Outages of Sonda or artifact storage do not count;
-            workers return those jobs to the queue, and a job returned {VOICE_MAX_RELEASES} times fails as well.
+            workers return those jobs to the queue, which holds each one back longer every time (up to an hour), and a job
+            returned {VOICE_MAX_RELEASES} times, after about 14 hours of failures, fails as well.
           </CardDescription>
         </div>
         <Button variant="outline" onClick={() => retry.mutate()} disabled={retry.isPending || !queue.data?.failed}>

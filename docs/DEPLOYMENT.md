@@ -551,15 +551,20 @@ answering with another schema or model; artifact storage unavailable (5xx,
 throttling, a network error or timeout, or system storage refusing Core or
 not configured); Core not taking the scores (a network error or 5xx on the
 completion, sent once more after 2 s); or the worker shutting down. Core holds
-a released job back for 60 s; the worker takes the next job after its normal
-5 s idle delay and does not back off for a release (an outage of Sonda itself
-is caught by the readiness check, which does back off). Core counts each
-release with its reason and time (schema 76, `0075_eval_voice_job_releases.sql`:
-`eval_voice_jobs.releases`, `last_release_reason`, `last_released_at`), and the
-20th release fails the job with `released-too-often`; otherwise a job released
-on every try would wait forever (#306). Because Core holds each released job
-back 60 s, an outage of about 20 minutes or more can fail waiting jobs this
-way; **Retry failed** brings them back. Failures caused by the
+a released job back by its own release count: 60 s after its first release,
+twice as long after each further one, at most 1 hour (1, 2, 4, 8, 16 and 32
+minutes, then hourly from the 7th release). The worker takes the next job
+after its normal 5 s idle delay and does not back off for a release (an
+outage of Sonda itself is caught by the readiness check, which does back off).
+Core counts each release with its reason and time (schema 76,
+`0075_eval_voice_job_releases.sql`: `eval_voice_jobs.releases`,
+`last_release_reason`, `last_released_at`), and the 20th release fails the job
+with `released-too-often`; otherwise a job released on every try would wait
+forever (#306). With the backoff, the 20th release comes at least 50,580 s
+(14 h 3 min) after the first, so only about 14 hours of continuous failure
+fails a job this way; a 20-minute outage costs a job at most 5 releases.
+**Retry failed** and a completed score reset the count, and with it the
+backoff. Failures caused by the
 job itself count toward its three attempts: a missing or changed recording,
 the job owner's own bucket refusing the download (400/401/403 such as
 AccessDenied or SignatureDoesNotMatch, or an endpoint the SSRF guard refuses;

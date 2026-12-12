@@ -98,13 +98,23 @@ export const voiceFailureSchema = z.object({
 export const VOICE_RELEASE_REASONS = ["scorer-unavailable", "storage-unavailable", "core-unavailable", "worker-stopping"] as const;
 export type VoiceReleaseReason = (typeof VOICE_RELEASE_REASONS)[number];
 /**
+ * How long Core holds a released job back, from its own release count:
+ * VOICE_RELEASE_DELAY_SECONDS after the first release, doubling with each
+ * further release up to VOICE_RELEASE_DELAY_MAX_SECONDS — 1, 2, 4, 8, 16 and
+ * 32 minutes, then 1 hour from the 7th release on. Computed in the release
+ * UPDATE; Retry failed and a completed score reset it with the count.
+ */
+export const VOICE_RELEASE_DELAY_SECONDS = 60;
+export const VOICE_RELEASE_DELAY_MAX_SECONDS = 60 * 60;
+/**
  * Releases a job may take before Core fails it with `released-too-often`
  * (#306). A release spends no attempt, so without a cap a job released on
  * every try (storage that never serves its recording, a Sonda that fails only
- * on it) would wait in the queue forever. Core holds each released job back
- * 60 s, so 20 releases mean about 20 minutes of failed tries; an outage
- * that long can fail waiting jobs this way, and Retry failed (which resets the
- * count) brings them back.
+ * on it) would wait in the queue forever. With the backoff above, the 20th
+ * release comes at least 50,580 s (14 h 3 min) after the first: 3,780 s of
+ * doubling delays, then 13 one-hour delays. So only about 14 hours of
+ * continuous failure fails a job this way; a 20-minute outage costs it at
+ * most 5 releases. Retry failed (which resets the count) brings it back.
  */
 export const VOICE_MAX_RELEASES = 20;
 /** From this many releases a waiting job is shown to admins as repeatedly released. */
