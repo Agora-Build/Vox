@@ -18,9 +18,11 @@ jobs:
     runs-on: ubuntu-latest
     # Backstop only, and a weak one: timeout-minutes does NOT apply to a step
     # that `uses:` a composite action, so this must sit at JOB level to bite at
-    # all. Caps a hang at 10 min instead of GitHub's 60. The healthy max across
-    # 287 runs of this workflow is ~200s.
-    timeout-minutes: 10
+    # all. It caps a v1.12-style hang (see the pin below) at 20 min instead of
+    # GitHub's 60. The healthy max across 287 runs of this workflow was ~200s,
+    # but two reviews of PR #307 (about 4.8k changed lines) were cancelled at
+    # the earlier 10-min cap, so large PRs need more room.
+    timeout-minutes: 20
     permissions:
       contents: read
       pull-requests: write
