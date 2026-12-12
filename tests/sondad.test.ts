@@ -202,6 +202,19 @@ describe("Core and Sonda over HTTP", () => {
     expect(error).toBeInstanceOf(InfraFailure);
   });
 
+  it("treats a body Core breaks off after the status as an outage, even when every byte arrived", async () => {
+    // What Core does once bytes are out and the stored object turns out longer or shorter than
+    // recorded (or its storage stream fails): it destroys the response instead of ending it.
+    const breakOff = (body: Buffer): Handler => (_req, res) => {
+      res.setHeader("Content-Type", "application/octet-stream");
+      res.write(body, () => setTimeout(() => res.destroy(), 20));
+    };
+    for (const body of [bytes.subarray(0, 5), bytes]) {
+      core.routes.set(`GET ${jobPath}/recordings/0`, breakOff(body));
+      expect(await rejection(download()), String(body.length)).toMatchObject({ name: "InfraFailure", reason: "storage-unavailable" });
+    }
+  });
+
   it("retries a failed lease renewal once, but not a lost lease", async () => {
     const signal = new AbortController().signal;
     const sequence = (...codes: number[]) => {

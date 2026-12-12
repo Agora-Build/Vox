@@ -559,7 +559,13 @@ the job owner's own bucket refusing the download (400/401/403 such as
 AccessDenied or SignatureDoesNotMatch, or an endpoint the SSRF guard refuses;
 Core answers 403), invalid input, audio FFmpeg cannot read, or Sonda refusing
 the batch's input (422 or 400; the worker logs Sonda's reason). So does a lease that expires because a worker stopped responding; a
-lease renewal is retried once before the worker gives up a job. Admins see the
+lease renewal is retried once before the worker gives up a job. Core holds
+each recording download to the size aeval recorded: when the bucket reports a
+different length, Core answers 422 (a changed recording); when it reports
+none, Core stops at the first byte past that size, or at an early end, and
+breaks the connection rather than ending the response. The worker cannot tell
+a broken transfer from a storage outage, so it releases the job, and its own
+size and SHA-256 check stays the backstop. Admins see the
 queue on **Console > Post-Eval** and can **Retry failed** to requeue every
 failed job with a fresh attempt budget, independent of any worker. Core logs
 each release and failure reason (`[post-eval] ...`); the worker logs causes by
