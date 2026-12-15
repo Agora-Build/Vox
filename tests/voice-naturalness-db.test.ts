@@ -44,6 +44,7 @@ import { registerPostEvalWorkerRoutes } from "../server/post-eval-workers";
 import {
   DOWNLOAD_LEASE_MARGIN_MS, exactSize, getVoiceNaturalness, registerVoiceNaturalnessRoutes, summarizeNaturalness, voiceInputs,
 } from "../server/voice-naturalness";
+import { POST_EVAL_SCORER_SINCE_MAX_DAYS } from "../shared/post-eval";
 import {
   VOICE_AUDIO_LIMIT, VOICE_MAX_RELEASES, VOICE_RELEASE_DELAY_MAX_SECONDS, VOICE_RELEASE_DELAY_SECONDS, VOICE_RELEASE_WARNING,
 } from "../shared/voice-naturalness";
@@ -572,6 +573,16 @@ describe.skipIf(!process.env.DATABASE_URL)("voice naturalness queue", () => {
       expect((await send({ scorer: "unavailable", since: new Date(Date.now() + 3_600_000).toISOString() })).status).toBe(204);
       expect(Date.parse((await listed()).scorerSince as string)).toBeLessThanOrEqual(Date.now());
       expect((await listed()).scorerReason).toBeNull();
+      // Nor one more than POST_EVAL_SCORER_SINCE_MAX_DAYS back: stored as that long ago. One within it is kept.
+      const days = (n: number) => n * 86_400_000;
+      for (const old of [new Date(Date.now() - days(40)).toISOString(), "0001-01-01T00:00:00Z"]) {
+        expect((await send({ scorer: "unavailable", since: old })).status, old).toBe(204);
+        expect(Math.abs(Date.parse((await listed()).scorerSince as string) - (Date.now() - days(POST_EVAL_SCORER_SINCE_MAX_DAYS))), old)
+          .toBeLessThan(60_000);
+      }
+      const recent = new Date(Date.now() - days(POST_EVAL_SCORER_SINCE_MAX_DAYS - 1)).toISOString();
+      expect((await send({ scorer: "unavailable", since: recent })).status).toBe(204);
+      expect((await listed()).scorerSince).toBe(recent);
       expect(warn.mock.calls.flat().filter((line) => String(line).includes("reports its scorer unavailable"))).toHaveLength(1);
 
       // Another worker in contact with a working scorer: the fleet can score.

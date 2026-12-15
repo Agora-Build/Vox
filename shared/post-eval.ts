@@ -10,6 +10,12 @@ import type { VoiceReleaseReason } from "./voice-naturalness";
 export const POST_EVAL_ONLINE_SECONDS = 60;
 /** The longest scorer reason Core stores; longer ones are cut. */
 export const POST_EVAL_SCORER_REASON_MAX = 200;
+/**
+ * How far back a scorer outage's start (`since`) may go, in days before the
+ * report: an earlier one (a worker's clock far off, or a made-up date) is
+ * stored as this long ago, just as a `since` in the future is stored as now.
+ */
+export const POST_EVAL_SCORER_SINCE_MAX_DAYS = 30;
 
 /**
  * What a worker reports about its scorer while it can't score: Sonda down,

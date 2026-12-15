@@ -4,7 +4,9 @@ import { pipeline } from "node:stream/promises";
 import express, { type Express, type Request, type Response } from "express";
 import type { PoolClient } from "pg";
 import { z } from "zod";
-import { POST_EVAL_ONLINE_SECONDS, POST_EVAL_SCORER_REASON_MAX, postEvalWorkerStatusSchema } from "@shared/post-eval";
+import {
+  POST_EVAL_ONLINE_SECONDS, POST_EVAL_SCORER_REASON_MAX, POST_EVAL_SCORER_SINCE_MAX_DAYS, postEvalWorkerStatusSchema,
+} from "@shared/post-eval";
 import { recordingAnalyses } from "@shared/recording-analysis";
 import {
   agentSpeechSeconds, voiceCompletionSchema, voiceFailureSchema, voiceInputsSchema, voiceReleaseSchema,
@@ -325,14 +327,15 @@ export function registerVoiceNaturalnessRoutes(app: Express) {
           SELECT scorer_status = 'unavailable' AND last_seen_at > now() - $2 * interval '1 second' AS unavailable
           FROM post_eval_workers WHERE id = $1
         `, [workerId, POST_EVAL_ONLINE_SECONDS]);
-        // since: the worker's own time, never in the future; without one, an
-        // outage already on record keeps its start.
+        // since: the worker's own time, never in the future nor more than
+        // POST_EVAL_SCORER_SINCE_MAX_DAYS ago; without one, an outage already
+        // on record keeps its start.
         await client.query(`
           UPDATE post_eval_workers SET last_seen_at = now(), scorer_status = $2::text, scorer_reason = $3::text,
-            scorer_since = CASE WHEN $2::text = 'unavailable' THEN LEAST(COALESCE($4::timestamptz,
-              CASE WHEN scorer_status = 'unavailable' THEN scorer_since END, now()), now()) END
+            scorer_since = CASE WHEN $2::text = 'unavailable' THEN GREATEST(LEAST(COALESCE($4::timestamptz,
+              CASE WHEN scorer_status = 'unavailable' THEN scorer_since END, now()), now()), now() - $5 * interval '1 day') END
           WHERE id = $1
-        `, [workerId, report.data.scorer, reason, unavailable ? report.data.since ?? null : null]);
+        `, [workerId, report.data.scorer, reason, unavailable ? report.data.since ?? null : null, POST_EVAL_SCORER_SINCE_MAX_DAYS]);
         if (unavailable && !before?.unavailable) {
           console.warn(`[post-eval] Worker ${workerId} reports its scorer unavailable: ${reason ?? "no reason given"}`);
         }
