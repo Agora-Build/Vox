@@ -1787,24 +1787,14 @@ describe("Eval Agent Daemon - aeval Version Detection", () => {
 
 describe("Eval Agent Daemon - per-chunk output dirs", () => {
   // vox-agentd.ts can't be imported (its module-level main() starts the
-  // daemon), so the wiring is pinned in its source; chunkArtifactPrefix and
-  // mergeChunkMetrics are tested in tests/eval-chunking.test.ts.
+  // daemon). The labelling rule is tested in tests/eval-chunking.test.ts
+  // (artifactDirLabels, chunkArtifactPrefixes); this tripwire only checks that
+  // the upload and the chunk merge both take it from there.
   const source = fs.readFileSync(path.join(__dirname, "..", "vox_eval_agentd", "vox-agentd.ts"), "utf8");
-  const body = (name: string) => {
-    const start = source.indexOf(`  private async ${name}(`);
-    expect(start, name).toBeGreaterThan(0);
-    return source.slice(start, source.indexOf("\n  }\n", start));
-  };
 
-  it("files each chunk's recordings under the output dir of that chunk's own aeval run", () => {
-    // No daemon-wide "last output dir" a failed run could leave pointing at the previous chunk.
-    expect(source).not.toMatch(/lastOutputDir/);
-    const chunked = body("runChunked");
-    expect(chunked).toContain("const { result, outputDir } = await this.runAeval(file);");
-    expect(chunked).toContain("artifactPrefix: chunkArtifactPrefix(outputDir, chunkFiles.length),");
-    // runAeval resolves the dir this run wrote, or null when aeval created none.
-    expect(source).toContain("private async runAeval(scenarioConfig: string): Promise<AevalRun>");
-    expect(source).toContain("finish(resolve, { result: results, outputDir: outputDir && fs.existsSync(outputDir) ? outputDir : null });");
+  it("labels uploaded dirs and chunk recordings with the one shared rule", () => {
+    expect(source.match(/\bartifactDirLabels\(/g)).toHaveLength(1);
+    expect(source.match(/\bchunkArtifactPrefixes\(/g)).toHaveLength(1);
   });
 });
 

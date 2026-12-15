@@ -244,7 +244,7 @@ export interface ChunkMetricsEntry {
   hasInterruptPhase: boolean;
   /**
    * Where this chunk's files sit among the job's uploaded artifacts (see
-   * chunkArtifactPrefix): a directory name, undefined for the flat layout,
+   * chunkArtifactPrefixes): a directory name, undefined for the flat layout,
    * or null when the chunk's run left no output dir — its recordings are
    * then left out of the merged `recording_analysis`.
    */
@@ -253,17 +253,35 @@ export interface ChunkMetricsEntry {
 }
 
 /**
- * A chunk's artifactPrefix, from the output dir of that chunk's OWN aeval run
- * — never another chunk's. A multi-chunk job uploads each run's files under
- * its scenario dir name (the parent of the session dir, as the daemon's
- * upload labels them); a single-chunk job uploads them flat (undefined). A
- * run that left no output dir uploaded nothing, so it gets null and
- * contributes no recordings, rather than recordings pointing at files that
- * aren't there (Core skips a recording it can't find, silently).
+ * Where each aeval output dir's files go among a job's uploaded artifacts —
+ * the one rule both the daemon's upload and the chunk merge
+ * (chunkArtifactPrefixes) follow, so a recording's path in
+ * `recording_analysis` always names a file that was uploaded. It depends only
+ * on the distinct dirs that exist (null: a run that left none): a single dir
+ * uploads flat (''), several are each namespaced by their scenario dir name
+ * (the session dir's parent, vox-<case>-<chunk>-...). So a multi-chunk job in
+ * which only one run left a dir uploads that dir flat.
  */
-export function chunkArtifactPrefix(outputDir: string | null, chunkCount: number): string | null | undefined {
-  if (!outputDir) return null;
-  return chunkCount > 1 ? path.basename(path.dirname(outputDir)) : undefined;
+export function artifactDirLabels(outputDirs: ReadonlyArray<string | null | undefined>): Map<string, string> {
+  const dirs = [...new Set(outputDirs.filter((dir): dir is string => !!dir))];
+  return new Map(dirs.map((dir) => [dir, dirs.length === 1 ? '' : path.basename(path.dirname(dir))]));
+}
+
+/**
+ * Each chunk's artifactPrefix, from the output dir of that chunk's OWN aeval
+ * run — never another chunk's — labelled as the upload labels it
+ * (artifactDirLabels over every chunk's dir): the dir's name, undefined for
+ * the flat layout, or null for a run that left no output dir. That run
+ * uploaded nothing, so it contributes no recordings, rather than recordings
+ * pointing at files that aren't there (Core skips a recording it can't find,
+ * silently).
+ */
+export function chunkArtifactPrefixes(outputDirs: ReadonlyArray<string | null>): Array<string | null | undefined> {
+  const labels = artifactDirLabels(outputDirs);
+  return outputDirs.map((dir) => {
+    const label = dir === null ? undefined : labels.get(dir);
+    return label === undefined ? null : label || undefined;
+  });
 }
 
 export interface ComputedRates {

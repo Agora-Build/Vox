@@ -30,7 +30,8 @@ import {
   headlineLatencyVals,
   buildChunkYaml,
   mergeChunkMetrics,
-  chunkArtifactPrefix,
+  artifactDirLabels,
+  chunkArtifactPrefixes,
   composeScenarioYaml,
 } from "../vox_eval_agentd/chunking";
 import path from "node:path";
@@ -499,35 +500,64 @@ function entry(metrics: Record<string, unknown>, over: Partial<ChunkMetricsEntry
   return { caseId: "RSP", chunkId: "chunk_001", sampleCount: 5, hasInterruptPhase: false, metrics, ...over };
 }
 
-describe("chunkArtifactPrefix", () => {
-  // aeval writes output/<scenario-basename>/<session>/; a multi-chunk upload names each run's files by <scenario-basename>.
+describe("artifact labels: the upload and the chunk merge", () => {
+  // aeval writes output/<scenario-basename>/<session>/; a multi-dir upload names each run's files by <scenario-basename>.
   const session = (scenario: string) => path.join("/app/aeval-data/output", scenario, "20261215_101500_ab12");
+  // Each chunk's aeval evidence names the same relative file, as every run writes recordings/session.wav.
+  const recordingId = `sha256:${"c".repeat(64)}`;
+  const chunk = (latency: number) => ({
+    ...respChunk([latency]),
+    recording_analysis: [{ recordingId, file: "recordings/session.wav", agentChannel: 1,
+      turns: [{ id: `${recordingId}:turn:0`, index: 0, agentSpans: [{ start_s: 1, end_s: 2 }] }] }],
+  });
+  const merge = (runs: Array<string | null>) => {
+    const prefixes = chunkArtifactPrefixes(runs);
+    return mergeChunkMetrics(runs.map((_dir, i) => entry(chunk(500 + i * 100), { chunkId: `chunk_00${i + 1}`, artifactPrefix: prefixes[i] })));
+  };
+  // What the daemon's upload names each run's recording (uploadArtifacts: <label>/<path in the dir>, or flat).
+  const uploaded = (runs: Array<string | null>) => {
+    const labels = artifactDirLabels(runs);
+    return [...labels.keys()].map((dir) => [labels.get(dir), "recordings/session.wav"].filter(Boolean).join("/"));
+  };
 
-  it("names a chunk's files by its own run's scenario dir, flat for a single chunk, and null for a run with no output dir", () => {
-    expect(chunkArtifactPrefix(session("vox-RSP_BASIC-chunk_002-x1"), 3)).toBe("vox-RSP_BASIC-chunk_002-x1");
-    expect(chunkArtifactPrefix(session("vox-RSP_BASIC-chunk_001-x1"), 1)).toBeUndefined();
-    expect(chunkArtifactPrefix(null, 3)).toBeNull();
-    expect(chunkArtifactPrefix(null, 1)).toBeNull();
+  it("labels one distinct dir flat and several by their scenario dir names, ignoring runs with none", () => {
+    const a = session("vox-RSP-chunk_001-a");
+    const c = session("vox-RSP-chunk_003-c");
+    expect([...artifactDirLabels([a])]).toEqual([[a, ""]]);
+    expect([...artifactDirLabels([a, null, c])]).toEqual([[a, "vox-RSP-chunk_001-a"], [c, "vox-RSP-chunk_003-c"]]);
+    expect([...artifactDirLabels([null, a, null, undefined])]).toEqual([[a, ""]]);
+    expect([...artifactDirLabels([a, a])]).toEqual([[a, ""]]); // the same dir twice is one dir
+    expect(artifactDirLabels([null, null]).size).toBe(0);
   });
 
-  it("leaves out the recordings of a chunk whose run left no output dir, never filing them under another chunk", () => {
-    // Each chunk's aeval evidence names the same relative file, as every run writes recordings/session.wav.
-    const recordingId = `sha256:${"c".repeat(64)}`;
-    const chunk = (latency: number) => ({
-      ...respChunk([latency]),
-      recording_analysis: [{ recordingId, file: "recordings/session.wav", agentChannel: 1,
-        turns: [{ id: `${recordingId}:turn:0`, index: 0, agentSpans: [{ start_s: 1, end_s: 2 }] }] }],
-    });
-    // The second run failed before writing an output dir; the first and third wrote theirs.
-    const runs: Array<string | null> = [session("vox-RSP-chunk_001-a"), null, session("vox-RSP-chunk_003-c")];
-    const merged = mergeChunkMetrics(runs.map((outputDir, i) => entry(chunk(500 + i * 100), {
-      chunkId: `chunk_00${i + 1}`, artifactPrefix: chunkArtifactPrefix(outputDir, runs.length),
-    })));
-    expect(recordingAnalyses(merged).map((recording) => recording.file)).toEqual([
-      "vox-RSP-chunk_001-a/recordings/session.wav", "vox-RSP-chunk_003-c/recordings/session.wav",
-    ]);
-    // Its latencies still count: only the recordings, which were never uploaded, are left out.
-    expect(rTurns(merged).map((turn) => turn.latency_ms)).toEqual([500, 600, 700]);
+  it("gives each chunk the label of its own run's dir: a name, undefined when flat, null without a dir", () => {
+    const a = session("vox-RSP-chunk_001-a");
+    const c = session("vox-RSP-chunk_003-c");
+    expect(chunkArtifactPrefixes([a, null, c])).toEqual(["vox-RSP-chunk_001-a", null, "vox-RSP-chunk_003-c"]);
+    expect(chunkArtifactPrefixes([a])).toEqual([undefined]);
+    // A multi-chunk job where only one run left a dir: the upload flattens it, so the prefix does too.
+    expect(chunkArtifactPrefixes([null, a, null])).toEqual([null, undefined, null]);
+    expect(chunkArtifactPrefixes([null, null])).toEqual([null, null]);
+  });
+
+  it("files every merged recording under a name the upload produces, and leaves out runs with no dir", () => {
+    const a = session("vox-RSP-chunk_001-a");
+    const b = session("vox-RSP-chunk_002-b");
+    const c = session("vox-RSP-chunk_003-c");
+    const cases: Array<[Array<string | null>, string[]]> = [
+      [[a, b, c], ["vox-RSP-chunk_001-a/recordings/session.wav", "vox-RSP-chunk_002-b/recordings/session.wav", "vox-RSP-chunk_003-c/recordings/session.wav"]],
+      [[a, null, c], ["vox-RSP-chunk_001-a/recordings/session.wav", "vox-RSP-chunk_003-c/recordings/session.wav"]],
+      [[null, null, c], ["recordings/session.wav"]],
+      [[a], ["recordings/session.wav"]],
+      [[null, null], []],
+    ];
+    for (const [runs, files] of cases) {
+      const merged = merge(runs);
+      expect(recordingAnalyses(merged).map((recording) => recording.file), JSON.stringify(runs)).toEqual(files);
+      expect(uploaded(runs), JSON.stringify(runs)).toEqual(files);
+      // Latencies of a run without a dir still count: only its recordings, never uploaded, are left out.
+      expect(rTurns(merged)).toHaveLength(runs.length);
+    }
   });
 });
 

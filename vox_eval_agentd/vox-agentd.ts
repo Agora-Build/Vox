@@ -75,7 +75,8 @@ import {
   buildChunkYaml,
   composeScenarioYaml,
   mergeChunkMetrics,
-  chunkArtifactPrefix,
+  artifactDirLabels,
+  chunkArtifactPrefixes,
   computePerCaseAndRates,
   enrichMetricsWithTurns,
   parseTurnsJson,
@@ -889,6 +890,7 @@ class VoxEvalAgentDaemon {
 
     const entries: ChunkMetricsEntry[] = [];
     const chunkResults: EvalResult[] = [];
+    const outputDirs: (string | null)[] = [];
 
     for (let i = 0; i < chunkFiles.length; i++) {
       const { group: g, file } = chunkFiles[i];
@@ -896,16 +898,18 @@ class VoxEvalAgentDaemon {
       // This run's own output dir: a run that left none contributes no recordings.
       const { result, outputDir } = await this.runAeval(file);
       chunkResults.push(result);
+      outputDirs.push(outputDir);
       entries.push({
         caseId: g.caseId,
         chunkId: g.chunkId,
         sampleCount: g.samples.length,
         hasInterruptPhase: groupHasInterruptPhase(g),
-        artifactPrefix: chunkArtifactPrefix(outputDir, chunkFiles.length),
         metrics: (result.rawData && typeof result.rawData === 'object')
           ? result.rawData as Record<string, unknown> : {},
       });
     }
+    // Labelled from every run's dir, as the upload labels them: one dir left uploads flat.
+    chunkArtifactPrefixes(outputDirs).forEach((prefix, i) => { entries[i].artifactPrefix = prefix; });
 
     console.log(`[Daemon] All ${chunkFiles.length} chunks complete — merging results`);
     const mergedRawData = mergeChunkMetrics(entries);
@@ -1841,17 +1845,19 @@ class VoxEvalAgentDaemon {
       return;
     }
 
-    const dirs = task.outputDirs.filter(d => fs.existsSync(d));
-    for (const missing of task.outputDirs.filter(d => !dirs.includes(d))) {
+    // Single-dir jobs keep the historical flat layout; multi-chunk jobs
+    // namespace each chunk by its scenario dir name (vox-<case>-<chunk>-...).
+    // The same rule labels recordings in a chunked result (artifactDirLabels).
+    const labels = artifactDirLabels(task.outputDirs.filter(d => fs.existsSync(d)));
+    const dirs = [...labels.keys()];
+    for (const missing of task.outputDirs.filter(d => !labels.has(d))) {
       console.warn(`[Daemon] Output dir not found for job ${task.jobId}: ${missing} — files may have been lost after restart`);
     }
     if (dirs.length === 0) {
       await this.updateArtifactStatus(task.jobId, 'failed');
       return;
     }
-    // Single-dir jobs keep the historical flat layout; multi-chunk jobs
-    // namespace each chunk by its scenario dir name (vox-<case>-<chunk>-...).
-    const labelFor = (d: string) => dirs.length === 1 ? '' : path.basename(path.dirname(d));
+    const labelFor = (d: string) => labels.get(d) ?? '';
 
     try {
       console.log(`[Daemon] Uploading artifacts for job ${task.jobId}...`);
