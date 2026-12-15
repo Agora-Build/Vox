@@ -592,7 +592,13 @@ none, Core stops at the first byte past that size, or at an early end, and
 breaks the connection rather than ending the response. The worker cannot tell
 a broken transfer from a storage outage, so it releases the job (one that
 breaks on every try ends at the release cap), and its own size and SHA-256
-check stays the backstop. Admins see the
+check stays the backstop. A download also lasts only as long as the worker's
+lease: when the lease would end, plus 2 s, Core checks the claim again. A
+renewed lease (the worker renews every 25 s) lets the download go on; a lease
+that expired or was released (the worker disabled, its token rotated or
+revoked, the job claimed by another worker) stops it, and Core logs
+`[post-eval] Download of result N's recording stopped: its lease ended`. No
+download runs longer than 5 minutes. Admins see the
 queue on **Console > Post-Eval** and can **Retry failed** to requeue every
 failed job with fresh attempts and a zero release count, independent of any
 worker. The queue card also says how many waiting jobs workers have released

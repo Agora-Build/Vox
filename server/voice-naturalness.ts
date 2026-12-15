@@ -43,6 +43,13 @@ export function exactSize(size: number): Transform {
 
 const LEASE_SECONDS = 90;
 const MAX_ATTEMPTS = VOICE_MAX_ATTEMPTS;
+/** A recording download never runs longer than this, however often its lease is renewed. */
+const MAX_DOWNLOAD_MS = 5 * 60_000;
+/**
+ * How far past its lease's end a recording download may run before Core
+ * checks the claim again, so a renewal already on its way can land.
+ */
+export const DOWNLOAD_LEASE_MARGIN_MS = 2000;
 /** A per-job failure waits this long before another attempt. */
 const RETRY_DELAY_SECONDS = 30;
 
@@ -250,8 +257,9 @@ async function currentClaim(client: PoolClient, workerId: number, req: Request) 
   const id = z.coerce.number().int().positive().max(2_147_483_647).safeParse(req.params.id);
   const lease = z.string().uuid().safeParse(req.get("X-Vox-Voice-Lease"));
   if (!id.success || !lease.success) return undefined;
-  const { rows } = await client.query<{ id: number; lease: string; owner_id: number | null; inputs: VoiceInputs }>(`
-    SELECT q.eval_result_id AS id, q.lease_id AS lease, q.inputs, j.created_by AS owner_id
+  const { rows } = await client.query<{ id: number; lease: string; owner_id: number | null; inputs: VoiceInputs; lease_ms: number }>(`
+    SELECT q.eval_result_id AS id, q.lease_id AS lease, q.inputs, j.created_by AS owner_id,
+      (EXTRACT(EPOCH FROM q.lease_until - now()) * 1000)::float8 AS lease_ms
     FROM eval_voice_jobs q
     JOIN eval_results r ON r.id = q.eval_result_id
     JOIN eval_jobs j ON j.id = r.eval_job_id
@@ -259,6 +267,17 @@ async function currentClaim(client: PoolClient, workerId: number, req: Request) 
       AND q.worker_id = $3 AND j.kind <> 'analyze'
   `, [id.data, lease.data, workerId]);
   return rows[0];
+}
+
+/** Milliseconds left on a claim's lease, read outside any transaction; undefined once it is gone. */
+async function leaseRemainingMs(resultId: number, lease: string, workerId: number): Promise<number | undefined> {
+  const { rows: [row] } = await pool.query<{ ms: number }>(`
+    SELECT (EXTRACT(EPOCH FROM q.lease_until - now()) * 1000)::float8 AS ms
+    FROM eval_voice_jobs q JOIN post_eval_workers w ON w.id = q.worker_id
+    WHERE q.eval_result_id = $1 AND q.lease_id = $2 AND q.worker_id = $3 AND q.status = 'running'
+      AND q.lease_until > now() AND w.enabled
+  `, [resultId, lease, workerId]);
+  return row?.ms;
 }
 
 export function registerVoiceNaturalnessRoutes(app: Express) {
@@ -360,13 +379,38 @@ export function registerVoiceNaturalnessRoutes(app: Express) {
 
   app.get(`${base}/:id/recordings/:index`, async (req, res, next) => {
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 5 * 60_000);
+    const timer = setTimeout(() => controller.abort(), MAX_DOWNLOAD_MS);
+    let leaseTimer: NodeJS.Timeout | undefined;
+    let done = false;
+    let leaseEnded = false;
     const close = () => controller.abort();
     res.once("close", close);
     try {
-      const claim = await withWorker(req, res, (client, workerId) => currentClaim(client, workerId, req));
+      const claim = await withWorker(req, res, async (client, workerId) => {
+        const found = await currentClaim(client, workerId, req);
+        return found && { ...found, workerId };
+      });
       if (res.headersSent) return;
       if (!claim) return void res.sendStatus(409);
+      // The download lasts only as long as the claim's lease, and at most
+      // MAX_DOWNLOAD_MS: when the lease would end (plus a small margin) Core
+      // checks the claim again. The worker renews its 90 s lease every 25 s,
+      // so a renewed lease lets the download go on; one that ended (left to
+      // expire, or released by a disable, rotate or revoke) stops it.
+      const watchLease = (remainingMs: number) => {
+        leaseTimer = setTimeout(async () => {
+          let remaining: number | undefined;
+          try {
+            remaining = await leaseRemainingMs(claim.id, claim.lease, claim.workerId);
+          } catch { /* unknown: stop as if the lease ended */ }
+          if (done) return;
+          if (remaining === undefined) {
+            leaseEnded = true;
+            controller.abort();
+          } else watchLease(remaining);
+        }, Math.max(0, remainingMs) + DOWNLOAD_LEASE_MARGIN_MS);
+      };
+      watchLease(claim.lease_ms);
       const index = z.coerce.number().int().nonnegative().safeParse(req.params.index);
       const recording = index.success ? claim.inputs[index.data] : undefined;
       if (!recording || claim.owner_id === null) return void res.sendStatus(404);
@@ -374,6 +418,11 @@ export function registerVoiceNaturalnessRoutes(app: Express) {
       try {
         object = await getArtifactObjectStream(claim.owner_id, recording.key, controller.signal);
       } catch (error) {
+        // The lease ended while storage was still answering: the claim is gone.
+        if (leaseEnded) {
+          if (!res.headersSent && !res.destroyed) res.sendStatus(409);
+          return;
+        }
         // A missing object (404) or the owner's own storage refusing (403) is
         // this job's problem: it counts as an attempt. Any other failure is
         // an outage the worker releases the job for (503). See artifactStorageFailure.
@@ -402,14 +451,19 @@ export function registerVoiceNaturalnessRoutes(app: Express) {
         await pipeline(object.body, exactSize(recording.size), res, { signal: controller.signal });
       } catch (error) {
         if (error instanceof RecordingSizeError) console.warn(`[post-eval] Download of result ${claim.id}'s recording stopped: ${error.message}`);
+        if (leaseEnded) console.warn(`[post-eval] Download of result ${claim.id}'s recording stopped: its lease ended`);
         throw error;
       } finally { object.close(); }
     } catch (error) {
-      if (!res.headersSent && !res.destroyed) next(error);
-      else if (!res.destroyed) res.destroy();
+      if (!res.headersSent && !res.destroyed) {
+        if (leaseEnded) res.sendStatus(409);
+        else next(error);
+      } else if (!res.destroyed) res.destroy();
     }
     finally {
+      done = true;
       clearTimeout(timer);
+      clearTimeout(leaseTimer);
       res.off("close", close);
     }
   });

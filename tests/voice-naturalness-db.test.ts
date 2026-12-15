@@ -13,14 +13,18 @@ await vi.hoisted(async () => {
 });
 
 const storageObject = vi.hoisted(() => ({
-  mode: "ok" as "ok" | "missing" | "down" | "resized" | "guarded" | "system-denied" | "custom",
+  mode: "ok" as "ok" | "missing" | "down" | "resized" | "guarded" | "system-denied" | "custom" | "stall",
   // mode "custom": the object to return (a body and maybe a ContentLength).
   custom: undefined as undefined | (() => { body: import("node:stream").Readable; contentLength?: number }),
 }));
 vi.mock("../server/s3", async (original) => ({
   // The real artifactStorageFailure classifies what this stub throws.
   ...await original<typeof import("../server/s3")>(),
-  getArtifactObjectStream: async () => {
+  getArtifactObjectStream: async (_owner: number, _key: string, signal?: AbortSignal) => {
+    // "stall": storage never answers; the request ends only when Core aborts it.
+    if (storageObject.mode === "stall") {
+      await new Promise((_resolve, reject) => signal?.addEventListener("abort", () => reject(signal.reason), { once: true }));
+    }
     if (storageObject.mode === "missing") throw Object.assign(new Error("The specified key does not exist."), { name: "NoSuchKey" });
     if (storageObject.mode === "down") throw Object.assign(new Error("connect ECONNREFUSED"), { name: "TimeoutError" });
     if (storageObject.mode === "guarded") {
@@ -37,7 +41,9 @@ vi.mock("../server/s3", async (original) => ({
 
 import { hashToken, pool, storage } from "../server/storage";
 import { registerPostEvalWorkerRoutes } from "../server/post-eval-workers";
-import { exactSize, getVoiceNaturalness, registerVoiceNaturalnessRoutes, summarizeNaturalness, voiceInputs } from "../server/voice-naturalness";
+import {
+  DOWNLOAD_LEASE_MARGIN_MS, exactSize, getVoiceNaturalness, registerVoiceNaturalnessRoutes, summarizeNaturalness, voiceInputs,
+} from "../server/voice-naturalness";
 import {
   VOICE_AUDIO_LIMIT, VOICE_MAX_RELEASES, VOICE_RELEASE_DELAY_MAX_SECONDS, VOICE_RELEASE_DELAY_SECONDS, VOICE_RELEASE_WARNING,
 } from "../shared/voice-naturalness";
@@ -812,6 +818,98 @@ describe.skipIf(!process.env.DATABASE_URL)("voice naturalness queue", () => {
           [id, JSON.stringify(size)]);
         expect((await download()).status, String(size)).toBe(422);
       }
+    } finally {
+      storageObject.mode = "ok";
+      storageObject.custom = undefined;
+      warn.mockRestore();
+    }
+  });
+
+  it("checks a download's claim when its lease would end: a renewed lease goes on, an ended one stops the stream", async () => {
+    // Checked at the lease's end plus this margin (each case below leaves 1 s of lease).
+    expect(DOWNLOAD_LEASE_MARGIN_MS).toBe(2000);
+
+    const worker = await liveWorker();
+    const id = await seedJob(); // a 3-byte recording
+    const claim = (await claimAs(worker.auth))!;
+    const headers = { ...worker.auth, "X-Vox-Voice-Lease": claim.lease };
+    // The bucket sends one byte, then the rest after a pause (unless Core closes it first).
+    const sources: Readable[] = [];
+    const slowBody = (pauseMs: number) => () => {
+      const body = new Readable({ read() {} });
+      body.push("w");
+      const timer = setTimeout(() => { body.push("av"); body.push(null); }, pauseMs);
+      body.once("close", () => clearTimeout(timer));
+      sources.push(body);
+      return { body };
+    };
+    const download = async (during?: () => Promise<unknown>) => {
+      const started = Date.now();
+      const chunks: Buffer[] = [];
+      let broken = false;
+      let status: number | undefined;
+      try {
+        const response = await fetch(`${base}/api/vox-eval-sondad/jobs/${id}/recordings/0`, { headers });
+        status = response.status;
+        await during?.();
+        for await (const chunk of response.body!) chunks.push(Buffer.from(chunk));
+      } catch { broken = true; }
+      return { status, body: Buffer.concat(chunks).toString(), broken, seconds: (Date.now() - started) / 1000 };
+    };
+    const shortLease = () => pool.query("UPDATE eval_voice_jobs SET lease_until = now() + interval '1 second' WHERE eval_result_id = $1", [id]);
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      storageObject.mode = "custom";
+      // Renewed mid-download (as the worker does every 25 s): the stream goes on past the old lease.
+      await shortLease();
+      storageObject.custom = slowBody(4000);
+      const renewed = await download(async () => {
+        expect((await fetch(`${base}/api/vox-eval-sondad/jobs/${id}/renew`, { method: "POST", headers })).status).toBe(204);
+      });
+      expect(renewed).toMatchObject({ status: 200, body: "wav", broken: false });
+      expect(renewed.seconds).toBeGreaterThanOrEqual(3.5);
+
+      // Renewed, then that lease runs out too: checked again at its new end, and cut there.
+      await shortLease();
+      storageObject.custom = slowBody(10_000);
+      const renewedThenExpired = await download(async () => {
+        await new Promise((resolve) => setTimeout(resolve, 1500));
+        await pool.query("UPDATE eval_voice_jobs SET lease_until = now() + interval '2.5 seconds' WHERE eval_result_id = $1", [id]);
+      });
+      expect(renewedThenExpired.broken).toBe(true);
+      expect(renewedThenExpired.seconds).toBeGreaterThanOrEqual(5);
+      expect(renewedThenExpired.seconds).toBeLessThan(8.5);
+
+      // The lease runs out: cut at its end plus the margin, not after five minutes.
+      await shortLease();
+      storageObject.custom = slowBody(10_000);
+      const expired = await download();
+      expect(expired).toMatchObject({ status: 200, broken: true });
+      expect(expired.body.length).toBeLessThan(3);
+      expect(expired.seconds).toBeLessThan(6);
+      await vi.waitFor(() => expect(warn.mock.calls.flat().join("\n")).toContain(`Download of result ${id}'s recording stopped: its lease ended`));
+      expect(sources.at(-1)!.destroyed).toBe(true); // the bucket's stream is closed too
+
+      // The worker is disabled mid-download, and another worker claims the requeued job
+      // (a fresh lease that runs well past the check): the first stream stops all the same.
+      const other = await (await manage("POST", adminPath, admin, { name: "Vox GPU 04" })).json();
+      const otherAuth = { Authorization: `Bearer ${other.token}` };
+      await pool.query(`UPDATE eval_voice_jobs SET status = 'running', worker_id = $2, lease_id = $3,
+        lease_until = now() + interval '1 second' WHERE eval_result_id = $1`, [id, worker.id, claim.lease]);
+      const disabled = await download(async () => {
+        expect((await manage("PATCH", `${adminPath}/${worker.id}`, admin, { action: "set-enabled", enabled: false })).status).toBe(204);
+        expect((await claimAs(otherAuth))?.id).toBe(id);
+      });
+      expect(disabled.broken).toBe(true);
+      expect(disabled.seconds).toBeLessThan(6);
+
+      // A lease that ends before storage answers: the claim is gone (409).
+      await liveWorker();
+      await pool.query(`UPDATE eval_voice_jobs SET status = 'running', worker_id = $2, lease_id = $3,
+        lease_until = now() + interval '1 second' WHERE eval_result_id = $1`, [id, worker.id, claim.lease]);
+      storageObject.custom = undefined;
+      storageObject.mode = "stall";
+      expect((await download()).status).toBe(409);
     } finally {
       storageObject.mode = "ok";
       storageObject.custom = undefined;
