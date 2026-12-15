@@ -30,8 +30,11 @@ import {
   headlineLatencyVals,
   buildChunkYaml,
   mergeChunkMetrics,
+  chunkArtifactPrefix,
   composeScenarioYaml,
 } from "../vox_eval_agentd/chunking";
+import path from "node:path";
+import { recordingAnalyses } from "../shared/recording-analysis";
 
 const pad = (i: number) => String(i).padStart(3, "0");
 const browserFalsePreset = "config/analysis_presets/lab_int_false.yaml";
@@ -495,6 +498,38 @@ function iTurns(m: Record<string, unknown>) {
 function entry(metrics: Record<string, unknown>, over: Partial<ChunkMetricsEntry> = {}): ChunkMetricsEntry {
   return { caseId: "RSP", chunkId: "chunk_001", sampleCount: 5, hasInterruptPhase: false, metrics, ...over };
 }
+
+describe("chunkArtifactPrefix", () => {
+  // aeval writes output/<scenario-basename>/<session>/; a multi-chunk upload names each run's files by <scenario-basename>.
+  const session = (scenario: string) => path.join("/app/aeval-data/output", scenario, "20261215_101500_ab12");
+
+  it("names a chunk's files by its own run's scenario dir, flat for a single chunk, and null for a run with no output dir", () => {
+    expect(chunkArtifactPrefix(session("vox-RSP_BASIC-chunk_002-x1"), 3)).toBe("vox-RSP_BASIC-chunk_002-x1");
+    expect(chunkArtifactPrefix(session("vox-RSP_BASIC-chunk_001-x1"), 1)).toBeUndefined();
+    expect(chunkArtifactPrefix(null, 3)).toBeNull();
+    expect(chunkArtifactPrefix(null, 1)).toBeNull();
+  });
+
+  it("leaves out the recordings of a chunk whose run left no output dir, never filing them under another chunk", () => {
+    // Each chunk's aeval evidence names the same relative file, as every run writes recordings/session.wav.
+    const recordingId = `sha256:${"c".repeat(64)}`;
+    const chunk = (latency: number) => ({
+      ...respChunk([latency]),
+      recording_analysis: [{ recordingId, file: "recordings/session.wav", agentChannel: 1,
+        turns: [{ id: `${recordingId}:turn:0`, index: 0, agentSpans: [{ start_s: 1, end_s: 2 }] }] }],
+    });
+    // The second run failed before writing an output dir; the first and third wrote theirs.
+    const runs: Array<string | null> = [session("vox-RSP-chunk_001-a"), null, session("vox-RSP-chunk_003-c")];
+    const merged = mergeChunkMetrics(runs.map((outputDir, i) => entry(chunk(500 + i * 100), {
+      chunkId: `chunk_00${i + 1}`, artifactPrefix: chunkArtifactPrefix(outputDir, runs.length),
+    })));
+    expect(recordingAnalyses(merged).map((recording) => recording.file)).toEqual([
+      "vox-RSP-chunk_001-a/recordings/session.wav", "vox-RSP-chunk_003-c/recordings/session.wav",
+    ]);
+    // Its latencies still count: only the recordings, which were never uploaded, are left out.
+    expect(rTurns(merged).map((turn) => turn.latency_ms)).toEqual([500, 600, 700]);
+  });
+});
 
 describe("mergeChunkMetrics", () => {
   it("concatenates and re-indexes response turns", () => {

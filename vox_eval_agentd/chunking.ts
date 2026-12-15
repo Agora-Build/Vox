@@ -15,6 +15,7 @@
  * so the tested logic is the same code that runs in production.
  */
 
+import path from 'node:path';
 import yaml from 'js-yaml';
 import { recordingAnalyses, type RecordingAnalysis } from '../shared/recording-analysis';
 
@@ -241,8 +242,28 @@ export interface ChunkMetricsEntry {
   sampleCount: number;
   /** True when samples measure interruption (audio.wait_for_speech_start present). */
   hasInterruptPhase: boolean;
-  artifactPrefix?: string;
+  /**
+   * Where this chunk's files sit among the job's uploaded artifacts (see
+   * chunkArtifactPrefix): a directory name, undefined for the flat layout,
+   * or null when the chunk's run left no output dir — its recordings are
+   * then left out of the merged `recording_analysis`.
+   */
+  artifactPrefix?: string | null;
   metrics: Record<string, unknown>;
+}
+
+/**
+ * A chunk's artifactPrefix, from the output dir of that chunk's OWN aeval run
+ * — never another chunk's. A multi-chunk job uploads each run's files under
+ * its scenario dir name (the parent of the session dir, as the daemon's
+ * upload labels them); a single-chunk job uploads them flat (undefined). A
+ * run that left no output dir uploaded nothing, so it gets null and
+ * contributes no recordings, rather than recordings pointing at files that
+ * aren't there (Core skips a recording it can't find, silently).
+ */
+export function chunkArtifactPrefix(outputDir: string | null, chunkCount: number): string | null | undefined {
+  if (!outputDir) return null;
+  return chunkCount > 1 ? path.basename(path.dirname(outputDir)) : undefined;
 }
 
 export interface ComputedRates {
@@ -508,7 +529,7 @@ export function mergeChunkMetrics(entries: ChunkMetricsEntry[]): Record<string, 
 
   for (const e of entries) {
     const m = e.metrics;
-    for (const recording of recordingAnalyses(m)) {
+    for (const recording of e.artifactPrefix === null ? [] : recordingAnalyses(m)) {
       recordings.push(e.artifactPrefix ? { ...recording, file: `${e.artifactPrefix}/${recording.file}` } : recording);
     }
     const rl = (m.response_metrics as Record<string, unknown> | undefined)?.latency as Record<string, unknown> | undefined;
