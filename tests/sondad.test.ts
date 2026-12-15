@@ -7,11 +7,11 @@ import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
-import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { postEvalWorkerStatusSchema } from "../shared/post-eval";
 import {
   BATCH_PATH, batchTimeoutMs, checkHealth, checkSondaUrl, combineParts, describeError, downloadRecording, HEALTH_FILE,
-  HEALTH_STALE_MS, InfraFailure, isPrivateAddress, JobFailure, MAX_BATCH_FRAMES, planBatches, poll, renewLease, rest,
+  HEALTH_STALE_MS, InfraFailure, isPrivateAddress, JobFailure, MAX_BATCH_FRAMES, planBatches, poll, renewLease,
   SCORER_ID, scorerFor, sondaReady, SPEECH_RATE, STATUS_PATH, toTenPointScale, turnScore, validateClaim, windowCount, work,
 } from "../vox_eval_sondad/sondad.mjs";
 
@@ -158,7 +158,12 @@ describe("Core and Sonda over HTTP", () => {
     [core, sonda] = await Promise.all([stub(), stub()]);
     temp = await mkdtemp(join(tmpdir(), "sondad-test-"));
   });
+  // A worker whose Sonda is unavailable reports to Core from its own timer until
+  // it stops: tests that leave Sonda down stop it, so no report reaches a later test.
+  const stops: AbortController[] = [];
+  const stopSignal = () => { const stop = new AbortController(); stops.push(stop); return stop.signal; };
   afterEach(() => {
+    for (const stop of stops.splice(0)) stop.abort();
     core.calls.length = 0; core.routes.clear();
     sonda.calls.length = 0; sonda.routes.clear();
     logs.length = 0;
@@ -242,20 +247,22 @@ describe("Core and Sonda over HTTP", () => {
       return {};
     };
     core.routes.set("POST /api/vox-eval-sondad/jobs/claim", status(204));
+    core.routes.set(`POST ${STATUS_PATH}`, status(204));
+    const claims = () => core.calls.filter((call) => call.path !== STATUS_PATH).map((call) => call.path);
     const state = { failures: 0 };
-    const options = { vox: core.url, sonda: sonda.url, auth, stop: new AbortController().signal, state, log, ready: isReady };
+    const options = { vox: core.url, sonda: sonda.url, auth, stop: stopSignal(), state, log, ready: isReady };
     expect(await poll(options)).toBe(5000);
     expect(await poll(options)).toBe(10_000);
     expect(await poll(options)).toBe(20_000);
-    expect(core.calls).toEqual([]);
+    expect(claims()).toEqual([]);
     expect(logs).toHaveLength(1); // logged once per outage, not per poll
     ready = true;
     expect(await poll(options)).toBe(5000); // idle: Core had nothing to claim
-    expect(core.calls.map((call) => call.path)).toEqual(["/api/vox-eval-sondad/jobs/claim"]);
+    expect(claims()).toEqual(["/api/vox-eval-sondad/jobs/claim"]);
     expect(state.failures).toBe(0);
   });
 
-  it("reports an unavailable Sonda to Core with its reason through the backoff, and stops once Sonda is ready", async () => {
+  it("reports an unavailable Sonda to Core with its reason from its own timer, and stops once Sonda is ready", async () => {
     let ready = false;
     const isReady = async () => {
       if (!ready) throw new InfraFailure("scorer-unavailable", "Sonda is not ready: TypeError: fetch failed (ECONNREFUSED)");
@@ -264,15 +271,15 @@ describe("Core and Sonda over HTTP", () => {
     core.routes.set(`POST ${STATUS_PATH}`, status(204));
     core.routes.set("POST /api/vox-eval-sondad/jobs/claim", status(204));
     const healthFile = join(temp, "health.json");
-    const stop = new AbortController().signal;
+    const stop = stopSignal();
     const state = { failures: 0 };
-    const options = { vox: core.url, sonda: sonda.url, auth, stop, state, log, ready: isReady, healthFile };
+    const options = { vox: core.url, sonda: sonda.url, auth, stop, state, log, ready: isReady, healthFile, statusIntervalMs: 100 };
     const reports = () => core.calls.filter((call) => call.path === STATUS_PATH).map((call) => JSON.parse(call.body));
     const before = Date.now();
     expect(await poll(options)).toBe(5000);
-    // The wait before the next check: a report at once, then one per interval, however long the backoff.
-    await rest(250, { vox: core.url, auth, stop, state, log, statusIntervalMs: 100 });
-    expect(reports()).toHaveLength(3);
+    // A report at once, then one per interval, whatever the loop is doing.
+    await vi.waitFor(() => expect(reports()).toHaveLength(3), { timeout: 2000, interval: 5 });
+    expect(Date.now() - before).toBeGreaterThanOrEqual(190);
     const reason = "Sonda is not ready: TypeError: fetch failed (ECONNREFUSED)";
     expect(reports()[0]).toEqual({ scorer: "unavailable", reason, since: expect.any(String) });
     expect(postEvalWorkerStatusSchema.safeParse(reports()[0]).success).toBe(true);
@@ -283,16 +290,17 @@ describe("Core and Sonda over HTTP", () => {
 
     // Still down: the backoff grows, the outage keeps its start, and nothing more is logged.
     expect(await poll(options)).toBe(10_000);
-    await rest(150, { vox: core.url, auth, stop, state, log, statusIntervalMs: 100 });
-    expect(reports().map((body) => body.since)).toEqual([since, since, since, since, since]);
+    await vi.waitFor(() => expect(reports().length).toBeGreaterThanOrEqual(5), { timeout: 2000, interval: 5 });
+    expect(new Set(reports().map((body) => body.since))).toEqual(new Set([since]));
     expect(core.calls.filter((call) => call.path.endsWith("/claim"))).toEqual([]);
     expect(logs).toEqual([`[vox-eval-sondad] Sonda is unavailable; not claiming work: ${reason}`]);
 
     // Sonda is back: one line, a claim (which tells Core the scorer is ok), and no more reports.
     ready = true;
-    const reported = reports().length;
     expect(await poll(options)).toBe(5000);
-    await rest(250, { vox: core.url, auth, stop, state, log, statusIntervalMs: 100 });
+    await new Promise((resolve) => setTimeout(resolve, 50)); // a report already in flight lands
+    const reported = reports().length;
+    await new Promise((resolve) => setTimeout(resolve, 300));
     expect(reports()).toHaveLength(reported);
     expect(core.calls.filter((call) => call.path.endsWith("/claim"))).toHaveLength(1);
     expect(logs).toHaveLength(2);
@@ -300,35 +308,57 @@ describe("Core and Sonda over HTTP", () => {
     expect((await checkHealth(healthFile)).healthy).toBe(true);
   });
 
-  it("logs a failed status report once until one goes through, and reports a new outage at once", async () => {
+  it("logs a failed status report once until one goes through, reports a new outage at once, and stops when the worker does", async () => {
     let answer = 503;
     core.routes.set(`POST ${STATUS_PATH}`, (_req, res) => { res.statusCode = answer; res.end(); });
     core.routes.set("POST /api/vox-eval-sondad/jobs/claim", status(204));
-    const stop = new AbortController().signal;
+    const stop = new AbortController();
     const state = { failures: 0 };
     let ready = false;
-    const options = { vox: core.url, sonda: sonda.url, auth, stop, state, log,
+    const options = { vox: core.url, sonda: sonda.url, auth, stop: stop.signal, state, log, statusIntervalMs: 50,
       ready: async () => { if (!ready) throw new InfraFailure("scorer-unavailable", "Sonda is not ready: HttpError: HTTP 503"); return {}; } };
     const reports = () => core.calls.filter((call) => call.path === STATUS_PATH).length;
-    await poll(options);
-    await rest(150, { vox: core.url, auth, stop, state, log, statusIntervalMs: 50 });
-    expect(reports()).toBeGreaterThanOrEqual(3);
-    expect(logs.filter((line) => line.includes("Could not report the scorer's status to Core: HttpError: HTTP 503"))).toHaveLength(1);
-    answer = 204;
-    await rest(60, { vox: core.url, auth, stop, state, log, statusIntervalMs: 50 });
-    answer = 503;
-    await rest(60, { vox: core.url, auth, stop, state, log, statusIntervalMs: 50 });
-    expect(logs.filter((line) => line.includes("Could not report"))).toHaveLength(2);
+    const failedReports = () => logs.filter((line) => line.includes("Could not report the scorer's status to Core: HttpError: HTTP 503"));
+    // The next report after the one now counted has gone through (its answer read).
+    const oneMore = async () => {
+      const count = reports();
+      await vi.waitFor(() => expect(reports()).toBeGreaterThan(count + 1), { timeout: 2000, interval: 5 });
+    };
+    try {
+      await poll(options);
+      await vi.waitFor(() => expect(reports()).toBeGreaterThanOrEqual(3), { timeout: 2000, interval: 5 });
+      expect(failedReports()).toHaveLength(1);
+      answer = 204;
+      await oneMore();
+      answer = 503;
+      await oneMore();
+      expect(failedReports()).toHaveLength(2);
 
-    // Ready, then down again: the new outage is reported without waiting for the interval.
-    answer = 204;
-    ready = true;
-    await poll(options);
-    ready = false;
-    await poll(options);
-    const count = reports();
-    await rest(10, { vox: core.url, auth, stop, state, log, statusIntervalMs: 60_000 });
-    expect(reports()).toBe(count + 1);
+      // Ready, then down again: the new outage is reported without waiting for the interval.
+      answer = 204;
+      ready = true;
+      await poll(options);
+      await new Promise((resolve) => setTimeout(resolve, 50)); // a report already in flight lands
+      ready = false;
+      const count = reports();
+      await poll({ ...options, statusIntervalMs: 60_000 });
+      await vi.waitFor(() => expect(reports()).toBe(count + 1), { timeout: 2000, interval: 5 });
+      await new Promise((resolve) => setTimeout(resolve, 150));
+      expect(reports()).toBe(count + 1);
+
+      // The worker stops: no report after that, though Sonda is still down.
+      ready = true;
+      await poll(options);
+      ready = false;
+      await poll(options);
+      await oneMore();
+      stop.abort();
+      const stopped = reports();
+      await new Promise((resolve) => setTimeout(resolve, 200));
+      expect(reports()).toBe(stopped);
+    } finally {
+      stop.abort();
+    }
   });
 
   it("keeps the health file fresh with each lease renewal while a job runs", async () => {
@@ -670,7 +700,7 @@ describe("Core and Sonda over HTTP", () => {
     serveBatches(() => ({ body: sondaReport({ 0: okTurn(61) }) }));
     core.routes.set("POST /api/vox-eval-sondad/jobs/claim", status(204));
     const state: { failures: number; sondaVerified?: boolean } = { failures: 0 };
-    const options = { vox: core.url, sonda: sonda.url, auth, stop: new AbortController().signal, state, log };
+    const options = { vox: core.url, sonda: sonda.url, auth, stop: stopSignal(), state, log };
     for (let i = 0; i < 3; i++) expect(await poll(options)).toBe(5000);
     expect(sonda.calls.filter((call) => call.path === "/health")).toHaveLength(3);
     expect(batchCalls()).toHaveLength(1); // the startup probe, not one per claim

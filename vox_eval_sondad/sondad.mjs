@@ -878,9 +878,11 @@ export async function work({ vox, sonda, auth, claim, stop, sondaVersion, log = 
  * @typedef {{
  *   failures: number; sondaReady?: boolean; sondaVerified?: boolean;
  *   scorer?: { status: "ok" | "unavailable"; reason?: string; since: Date };
- *   nextReport?: number; reportFailing?: boolean; healthFailing?: boolean;
+ *   reporter?: { timer?: ReturnType<typeof setTimeout>; sending: boolean; again: boolean };
+ *   reportFailing?: boolean; healthFailing?: boolean;
  * }} LoopState The polling loop's state: its backoff, Sonda's readiness, and
- * the scorer status it reports to Core and writes to the health file.
+ * the scorer status it reports to Core (`reporter`: the report timer) and
+ * writes to the health file.
  */
 
 /**
@@ -956,28 +958,56 @@ async function reportScorer({ vox, auth, stop, state, log }) {
 }
 
 /**
- * Wait `ms` before the next turn of the loop. A worker whose Sonda is
- * unavailable claims nothing, so Core would stop hearing from it and show it
- * offline, like a dead worker; while that lasts it reports the scorer's state
- * at once and then every `statusIntervalMs`, however long the readiness
- * backoff. Returns early when `stop` aborts.
- * @param {number} ms
+ * Report the scorer's status to Core from a timer of its own while Sonda is
+ * unavailable: at once, then every `intervalMs` until Sonda is ready again
+ * (stopReports) or the worker stops. A worker whose Sonda is unavailable
+ * claims nothing, so without these Core would stop hearing from it and show
+ * it offline, like a dead worker. The timer runs beside the loop, so reports
+ * keep coming while a readiness check waits on a hanging Sonda: `/health`,
+ * the OpenAPI document and the probe batch can take 70 s between them, longer
+ * than Core's contact window. One report at a time: the next is due
+ * `intervalMs` after the previous one started and is sent only once that one
+ * has finished. Called when an outage starts, which is reported at once (or
+ * as soon as a report still in flight ends).
  * @param {{ vox: URL; auth: Record<string, string>; stop: AbortSignal; state: LoopState;
- *   log?: (line: string) => void; statusIntervalMs?: number }} options
+ *   log: (line: string) => void; intervalMs: number }} options
  */
-export async function rest(ms, { vox, auth, stop, state, log = console.error, statusIntervalMs = STATUS_INTERVAL_MS }) {
-  const until = Date.now() + ms;
-  for (;;) {
-    const unavailable = state.scorer?.status === "unavailable";
-    if (unavailable && Date.now() >= (state.nextReport ?? 0)) {
-      state.nextReport = Date.now() + statusIntervalMs;
-      await reportScorer({ vox, auth, stop, state, log });
-    }
-    const left = until - Date.now();
-    if (left <= 0 || stop.aborted) return;
-    const wait = unavailable ? Math.min(left, Math.max(1, (state.nextReport ?? 0) - Date.now())) : left;
-    await delay(wait, undefined, { signal: stop }).catch(() => {});
+function reportWhileUnavailable({ vox, auth, stop, state, log, intervalMs }) {
+  if (!state.reporter) {
+    state.reporter = { sending: false, again: false };
+    stop.addEventListener("abort", () => stopReports(state), { once: true });
   }
+  const reporter = state.reporter;
+  clearTimeout(reporter.timer);
+  reporter.timer = undefined;
+  if (reporter.sending) {
+    reporter.again = true;
+    return;
+  }
+  const send = async () => {
+    reporter.timer = undefined;
+    reporter.again = false;
+    if (stop.aborted || state.scorer?.status !== "unavailable") return;
+    reporter.sending = true;
+    const started = Date.now();
+    await reportScorer({ vox, auth, stop, state, log });
+    reporter.sending = false;
+    if (stop.aborted || state.scorer?.status !== "unavailable") return;
+    reporter.timer = setTimeout(send, reporter.again ? 0 : Math.max(0, started + intervalMs - Date.now()));
+  };
+  void send();
+}
+
+/**
+ * Stop the reports (Sonda is ready again, or the worker stops). A report in
+ * flight finishes; none follows it.
+ * @param {LoopState} state
+ */
+function stopReports(state) {
+  if (!state.reporter) return;
+  clearTimeout(state.reporter.timer);
+  state.reporter.timer = undefined;
+  state.reporter.again = false;
 }
 
 /**
@@ -988,16 +1018,18 @@ export async function rest(ms, { vox, auth, stop, state, log = console.error, st
  * Sonda's batch route and model are verified with a probe at startup and
  * again after Sonda was unavailable (`state.sondaVerified`); before other
  * claims only its `/health` is read. Each check's outcome is written to the
- * health file, and a change between ready and unavailable is logged once.
+ * health file, and a change between ready and unavailable is logged once and
+ * starts or stops the status reports to Core (reportWhileUnavailable).
  * @param {{
  *   vox: URL; sonda: URL; auth: Record<string, string>; stop: AbortSignal;
  *   state: LoopState; log?: (line: string) => void; healthFile?: string;
  *   ready?: (sonda: URL, signal: AbortSignal, options: { probe: boolean }) => Promise<{ device?: string | null }>;
- *   sondaVersion?: string; renewIntervalMs?: number; renewRetryMs?: number;
+ *   statusIntervalMs?: number; sondaVersion?: string; renewIntervalMs?: number; renewRetryMs?: number;
  *   batchTimeout?: (speechSeconds: number) => number;
  * }} options
  */
-export async function poll({ vox, sonda, auth, stop, state, log = console.error, ready = sondaReady, healthFile, ...options }) {
+export async function poll({ vox, sonda, auth, stop, state, log = console.error, ready = sondaReady, healthFile,
+  statusIntervalMs = STATUS_INTERVAL_MS, ...options }) {
   const backoff = () => Math.min(MAX_BACKOFF_MS, IDLE_DELAY_MS * 2 ** state.failures++);
   const probe = !state.sondaVerified;
   try {
@@ -1015,7 +1047,7 @@ export async function poll({ vox, sonda, auth, stop, state, log = console.error,
     if (state.scorer?.status !== "unavailable") {
       log(`[vox-eval-sondad] Sonda is unavailable; not claiming work: ${reason}`);
       state.scorer = { status: "unavailable", reason, since: new Date() };
-      state.nextReport = 0; // report to Core at once
+      reportWhileUnavailable({ vox, auth, stop, state, log, intervalMs: statusIntervalMs });
     } else {
       state.scorer.reason = reason;
     }
@@ -1026,6 +1058,7 @@ export async function poll({ vox, sonda, auth, stop, state, log = console.error,
   }
   if (state.scorer?.status === "unavailable") {
     log(`[vox-eval-sondad] Sonda is ready again (unavailable since ${state.scorer.since.toISOString()}); claiming work`);
+    stopReports(state);
   }
   if (state.scorer?.status !== "ok") state.scorer = { status: "ok", since: new Date() };
   state.sondaReady = true;
@@ -1100,7 +1133,7 @@ async function main() {
   const state = { failures: 0 };
   while (!stop.signal.aborted) {
     const wait = await poll({ vox, sonda, auth: headers, stop: stop.signal, state, sondaVersion, healthFile: HEALTH_FILE });
-    await rest(wait, { vox, auth: headers, stop: stop.signal, state });
+    await delay(wait, undefined, { signal: stop.signal }).catch(() => {});
   }
 }
 

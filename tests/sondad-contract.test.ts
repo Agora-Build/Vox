@@ -1,5 +1,5 @@
 import { readFileSync } from "node:fs";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { previewArtifact } from "../server/artifact-preview";
 import { POST_EVAL_ONLINE_SECONDS, POST_EVAL_SCORER_REASON_MAX, postEvalWorkerStatusSchema } from "../shared/post-eval";
 import {
@@ -7,7 +7,7 @@ import {
   voiceFailureSchema, voiceReleaseSchema, voiceScorerSchema,
 } from "../shared/voice-naturalness";
 import {
-  FFMPEG_DEMUXERS, SCORER_ID, SONDA_VERSION_PATTERN, STATUS_INTERVAL_MS, STATUS_PATH, STATUS_REASON_MAX,
+  FFMPEG_DEMUXERS, InfraFailure, poll, SCORER_ID, SONDA_VERSION_PATTERN, STATUS_INTERVAL_MS, STATUS_PATH, STATUS_REASON_MAX,
 } from "../vox_eval_sondad/sondad.mjs";
 
 /**
@@ -77,6 +77,58 @@ describe("vox-eval-sondad and Core agree", () => {
     expect(STATUS_REASON_MAX).toBeLessThanOrEqual(POST_EVAL_SCORER_REASON_MAX);
     // One lost report must not make a worker whose scorer is down look offline.
     expect(2 * STATUS_INTERVAL_MS).toBeLessThan(POST_EVAL_ONLINE_SECONDS * 1000);
+  });
+
+  it("on contact while Sonda hangs: reports keep coming within Core's window through 70 s readiness probes", async () => {
+    // A stuck model or GPU: after the first failed check, each readiness check hangs as long as its
+    // timeouts allow (/health 5 s, OpenAPI 5 s, probe batch 60 s) before failing. The loop runs as
+    // main() runs it; time is faked, and Core answers each report at once, except one report that
+    // takes 25 s (longer than the interval) to show reports never overlap.
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+    const stop = new AbortController();
+    const reports: number[] = [];
+    let inFlight = 0;
+    let maxInFlight = 0;
+    const fetchMock = vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      expect(new URL(String(input)).pathname).toBe(STATUS_PATH);
+      reports.push(Date.now());
+      maxInFlight = Math.max(maxInFlight, ++inFlight);
+      if (reports.length === 4) await new Promise((resolve) => setTimeout(resolve, 25_000));
+      inFlight--;
+      return new Response(null, { status: 204 });
+    });
+    try {
+      let checks = 0;
+      const ready = () => new Promise<never>((_resolve, reject) => setTimeout(
+        () => reject(new InfraFailure("scorer-unavailable", "Sonda is not ready: TimeoutError: The operation was aborted due to timeout")),
+        checks++ === 0 ? 0 : 70_000,
+      ));
+      const options = { vox: new URL("http://core.test"), sonda: new URL("http://127.0.0.1:8765"), auth: {}, stop: stop.signal,
+        state: { failures: 0 }, log: () => {}, ready };
+      const start = Date.now();
+      const loop = (async () => {
+        while (!stop.signal.aborted) {
+          const wait = await poll(options);
+          await new Promise((resolve) => setTimeout(resolve, wait));
+        }
+      })();
+      await vi.advanceTimersByTimeAsync(15 * 60_000);
+      const end = Date.now();
+      stop.abort();
+      await vi.advanceTimersByTimeAsync(10 * 60_000);
+      await loop;
+      expect(checks).toBeGreaterThan(5);
+      const gaps = [...reports, end].map((at, i) => at - (i ? reports[i - 1] : start));
+      // The interval, except after the slow report: the next one follows it at once (a timer's 1 ms).
+      expect(gaps.filter((gap) => gap > STATUS_INTERVAL_MS)).toEqual([25_001]);
+      expect(Math.max(...gaps)).toBeLessThan(POST_EVAL_ONLINE_SECONDS * 1000);
+      expect(maxInFlight).toBe(1);
+      expect(reports.filter((at) => at > end)).toEqual([]); // none after the worker stopped
+    } finally {
+      stop.abort();
+      fetchMock.mockRestore();
+      vi.useRealTimers();
+    }
   });
 
   it("on the recording containers: every audio extension Core queues has a demuxer on the worker's FFmpeg list", () => {

@@ -628,7 +628,10 @@ while the worker runs, by the worker itself.
   it would otherwise stop contacting Core and look like a dead worker. It
   reports `POST /api/vox-eval-sondad/status` (`{scorer: "unavailable",
   reason, since}`, authenticated with its token like its other calls) at once
-  and then every 20 s until Sonda is ready again. Core stores it on the worker
+  and then every 20 s until Sonda is ready again. The reports run on a timer
+  of their own, so they keep coming while a readiness check waits on a hung
+  Sonda (its `/health`, OpenAPI and probe-batch timeouts add up to 70 s, more
+  than Core's 60 s contact window). Core stores it on the worker
   row (schema 77, `0076_post_eval_worker_scorer_status.sql`:
   `post_eval_workers.scorer_status`, `scorer_reason`, `scorer_since`) and
   counts the report as contact. The worker's next claim or lease renewal marks

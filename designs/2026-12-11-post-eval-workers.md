@@ -81,7 +81,8 @@ for reasons outside its recording.
 Update (2026-12-15, Sonda's health while running): checking Sonda before each
 claim meant a worker with Sonda down stopped contacting Core and read
 "offline", like a dead worker. While Sonda is unavailable the worker now
-reports that to Core every 20 s, with a bounded reason and since when; Core
+reports that to Core every 20 s from a timer of its own (so a readiness check
+hanging on Sonda doesn't pause them), with a bounded reason and since when; Core
 stores it on the worker row and counts it as contact, and a claim or renewal
 clears it. Admins see the worker online with its scorer unavailable and why;
 others see only that scoring is paused. The worker's image has a Docker
