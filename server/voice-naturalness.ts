@@ -238,18 +238,26 @@ async function recordContact(client: PoolClient, workerId: number) {
   `, [workerId]);
 }
 
+// Unicode property classes need the `u` flag, which a regex literal can't
+// carry under this project's TypeScript target (as in shared/secrets.ts).
+const FORMAT_CHARACTERS = new RegExp("\\p{Cf}+", "gu");
+const CONTROLS_AND_SPACE = new RegExp("[\\p{Cc}\\s]+", "gu");
+
 /**
  * A worker's reason for an unavailable scorer as Core stores and shows it to
- * admins: control characters and runs of whitespace become one space, any URL
- * becomes `<url>` (the worker already removes them; a URL can carry
- * credentials), at most POST_EVAL_SCORER_REASON_MAX characters; null when
- * nothing is left.
+ * admins: format characters (Unicode Cf: bidi overrides and isolates,
+ * zero-width characters) are removed, as they can reorder or hide what an
+ * admin reads; any URL becomes `<url>` (the worker already removes them; a
+ * URL can carry credentials); control characters (Cc) and runs of whitespace
+ * become one space; at most POST_EVAL_SCORER_REASON_MAX characters; null
+ * when nothing is left. Format characters go first, so none can split a URL
+ * out of the URL rule's sight.
  */
 export function scorerReasonText(reason: string | undefined): string | null {
   const text = (reason ?? "")
+    .replace(FORMAT_CHARACTERS, "")
     .replace(/\b[a-z][a-z0-9+.-]*:\/\/\S+/gi, "<url>")
-    // eslint-disable-next-line no-control-regex -- C0 and C1 control characters (Unicode Cc).
-    .replace(/[\x00-\x1f\x7f-\x9f\s]+/g, " ")
+    .replace(CONTROLS_AND_SPACE, " ")
     .trim()
     .slice(0, POST_EVAL_SCORER_REASON_MAX);
   return text || null;

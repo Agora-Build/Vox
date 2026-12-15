@@ -42,12 +42,28 @@ vi.mock("../server/s3", async (original) => ({
 import { hashToken, pool, storage } from "../server/storage";
 import { registerPostEvalWorkerRoutes } from "../server/post-eval-workers";
 import {
-  DOWNLOAD_LEASE_MARGIN_MS, exactSize, getVoiceNaturalness, registerVoiceNaturalnessRoutes, summarizeNaturalness, voiceInputs,
+  DOWNLOAD_LEASE_MARGIN_MS, exactSize, getVoiceNaturalness, registerVoiceNaturalnessRoutes, scorerReasonText, summarizeNaturalness,
+  voiceInputs,
 } from "../server/voice-naturalness";
 import { POST_EVAL_SCORER_SINCE_MAX_DAYS } from "../shared/post-eval";
 import {
   VOICE_AUDIO_LIMIT, VOICE_MAX_RELEASES, VOICE_RELEASE_DELAY_MAX_SECONDS, VOICE_RELEASE_DELAY_SECONDS, VOICE_RELEASE_WARNING,
 } from "../shared/voice-naturalness";
+
+describe("a worker's scorer reason as Core stores it", () => {
+  it("removes format characters, so none can reorder the text or hide a URL, and keeps the other rules", () => {
+    // Bidi overrides and isolates, zero-width characters and a BOM are invisible: removed, not turned into spaces.
+    expect(scorerReasonText("Sonda is not ready: \u202Edeliaf\u202C \u2066HTTP\u2069 50\u200B3\u200D\uFEFF\u00AD")).toBe(
+      "Sonda is not ready: deliaf HTTP 503");
+    // A format character inside a URL is removed before the URL rule runs, so the URL is still caught.
+    expect(scorerReasonText("fetch https:\u200B//user:secret@sonda.example/health failed")).toBe("fetch <url> failed");
+    expect(scorerReasonText("fetch h\u2060ttps\u200C://user:secret@sonda.example/health")).toBe("fetch <url>");
+    expect(scorerReasonText("\u202E\u200B\u2066\uFEFF")).toBeNull();
+    // Control characters (C0 and C1) and whitespace runs: one space.
+    expect(scorerReasonText(" a\u0007\u0085\u009B b\n\t c ")).toBe("a b c");
+    expect(scorerReasonText("x".repeat(250))).toHaveLength(200);
+  });
+});
 
 describe.skipIf(!process.env.DATABASE_URL)("voice naturalness queue", () => {
   let base: string;
@@ -555,7 +571,7 @@ describe.skipIf(!process.env.DATABASE_URL)("voice naturalness queue", () => {
       }
       const since = new Date(Date.now() - 5 * 60_000).toISOString();
       const reason = "Sonda is not ready: TypeError: fetch failed (ECONNREFUSED)";
-      expect((await send({ scorer: "unavailable", reason: `${reason}\u0007 via https://user:secret@sonda.example/health`, since })).status).toBe(204);
+      expect((await send({ scorer: "unavailable", reason: `${reason}\u0007 via\u202E https:\u200B//user:secret@sonda.example/health`, since })).status).toBe(204);
       expect(await listed()).toMatchObject({
         status: "scorer-unavailable", scorerReason: `${reason} via <url>`, scorerSince: since, lastSeenAt: expect.any(String),
       });

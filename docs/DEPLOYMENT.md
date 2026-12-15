@@ -636,8 +636,10 @@ while the worker runs, by the worker itself.
   `post_eval_workers.scorer_status`, `scorer_reason`, `scorer_since`) and
   counts the report as contact. The worker's next claim or lease renewal marks
   the scorer available again. The reason is the worker's own error text,
-  bounded to 200 characters, without URLs. Core keeps `since` between 30 days
-  ago and now: an earlier one is stored as 30 days ago, a later one as now.
+  bounded to 200 characters, without URLs; Core also turns control
+  characters into spaces and removes invisible formatting characters (bidi
+  overrides, zero-width). Core keeps `since` between 30 days ago and now: an
+  earlier one is stored as 30 days ago, a later one as now.
 - **Console > Post-Eval.** For admins, such a worker reads
   **Online · scorer unavailable since 14:05 — Sonda is not ready: ...** with
   the worker's reason, not **Offline**; the page also says "Scoring is paused:
