@@ -1,6 +1,6 @@
 # VOX — Privacy Policy
 
-**Last updated: July 10, 2026**
+**Last updated: December 15, 2026**
 
 ## 1. Introduction
 
@@ -65,6 +65,14 @@ We use information to:
 - authenticate users and manage accounts and organizations;
 - run the evaluations you request and generate metrics, rankings, and the
   leaderboard;
+- score how natural the AI agent's voice sounds in your evaluation runs. When an
+  evaluation run completes, its recordings, including those of private and
+  organization runs, are sent to scoring workers that VOX deploys and
+  authorizes, on VOX's own servers or on GPU servers VOX rents from cloud
+  providers. The workers pass only the AI agent's side of each conversation to
+  a speech-quality scorer running alongside them, then delete their copies; VOX
+  keeps only the resulting scores. Recordings you upload for analysis
+  (Tools > Analyze) are not sent. You cannot currently opt out of this scoring;
 - enforce rate limits, prevent abuse, and protect the integrity and security of
   the Service;
 - process payments for paid features;
