@@ -809,6 +809,12 @@ export const postEvalWorkers = pgTable("post_eval_workers", {
   tokenHash: text("token_hash").unique(),
   enabled: boolean("enabled").notNull().default(true),
   lastSeenAt: timestamp("last_seen_at", { withTimezone: true }),
+  // What the worker last told Core about its scorer (Sonda): "ok" or
+  // "unavailable" with a bounded reason and since when; null until it reports.
+  // Read only while last_seen_at is recent (migration 0076).
+  scorerStatus: varchar("scorer_status", { length: 16 }),
+  scorerReason: text("scorer_reason"),
+  scorerSince: timestamp("scorer_since", { withTimezone: true }),
 });
 
 export const evalVoiceJobs = pgTable("eval_voice_jobs", {

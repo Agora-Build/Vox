@@ -130,6 +130,7 @@ describe.skipIf(!process.env.DATABASE_URL)("voice naturalness queue", () => {
     expect(await (await fetch(base + fleetPath, { headers: basic })).json()).toEqual([]);
     expect((await (await fetch(base + adminPath, { headers: admin })).json())[0]).toEqual({
       id: workerId, name: "Vox GPU 01", enabled: false, hasToken: true, lastSeenAt: null, status: "offline",
+      scorerReason: null, scorerSince: null,
     });
     expect((await manage("PATCH", `${adminPath}/${workerId}`, admin, { action: "set-enabled", enabled: true })).status).toBe(204);
   });
@@ -527,6 +528,88 @@ describe.skipIf(!process.env.DATABASE_URL)("voice naturalness queue", () => {
     expect((await row(id)).status).toBe("failed");
   });
 
+  it("records a worker's unavailable scorer: admins see why and since when, others only that scoring is paused", async () => {
+    const worker = await liveWorker();
+    const id = await seedJob();
+    const statusPath = "/api/vox-eval-sondad/status";
+    const send = (body: unknown, headers = worker.auth) => fetch(base + statusPath, {
+      method: "POST", headers: { ...headers, "Content-Type": "application/json" }, body: JSON.stringify(body),
+    });
+    const listed = async () => (await (await fetch(base + adminPath, { headers: admin })).json() as Array<Record<string, unknown>>)
+      .find((item) => item.id === worker.id)!;
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      await pool.query("UPDATE post_eval_workers SET last_seen_at = NULL, scorer_status = NULL WHERE id = $1", [worker.id]);
+      expect((await getVoiceNaturalness(id))?.fleet).toBe("offline");
+      expect((await send({ scorer: "unavailable" }, {})).status).toBe(401);
+      for (const body of [{ scorer: "down" }, { scorer: "unavailable", extra: 1 }, { scorer: "unavailable", reason: "x".repeat(201) },
+        { scorer: "unavailable", since: "yesterday" }]) {
+        expect((await send(body)).status, JSON.stringify(body)).toBe(400);
+      }
+      const since = new Date(Date.now() - 5 * 60_000).toISOString();
+      const reason = "Sonda is not ready: TypeError: fetch failed (ECONNREFUSED)";
+      expect((await send({ scorer: "unavailable", reason: `${reason}\u0007 via https://user:secret@sonda.example/health`, since })).status).toBe(204);
+      expect(await listed()).toMatchObject({
+        status: "scorer-unavailable", scorerReason: `${reason} via <url>`, scorerSince: since, lastSeenAt: expect.any(String),
+      });
+      // Non-admins: the state only, no reason and no time.
+      expect((await (await fetch(base + fleetPath, { headers: basic })).json()).find((item: { id: number }) => item.id === worker.id))
+        .toEqual({ id: worker.id, name: "Vox GPU 03", status: "scorer-unavailable" });
+      expect(await getVoiceNaturalness(id)).toEqual({ status: "queued", stalled: false, fleet: "scorer-unavailable", result: null });
+      expect(warn.mock.calls.flat().filter((line) => String(line).includes("reports its scorer unavailable"))).toEqual([
+        `[post-eval] Worker ${worker.id} reports its scorer unavailable: ${reason} via <url>`,
+      ]);
+
+      // Later reports keep the outage's start (and a since in the future is never taken); only the first is logged.
+      expect((await send({ scorer: "unavailable", reason: "Sonda is not ready: HttpError: HTTP 503" })).status).toBe(204);
+      expect(await listed()).toMatchObject({ scorerReason: "Sonda is not ready: HttpError: HTTP 503", scorerSince: since });
+      expect((await send({ scorer: "unavailable", since: new Date(Date.now() + 3_600_000).toISOString() })).status).toBe(204);
+      expect(Date.parse((await listed()).scorerSince as string)).toBeLessThanOrEqual(Date.now());
+      expect((await listed()).scorerReason).toBeNull();
+      expect(warn.mock.calls.flat().filter((line) => String(line).includes("reports its scorer unavailable"))).toHaveLength(1);
+
+      // Another worker in contact with a working scorer: the fleet can score.
+      const { rows: [other] } = await pool.query(`INSERT INTO post_eval_workers (name, token_hash, last_seen_at)
+        VALUES ('Vox GPU ok', $1, now()) RETURNING id`, [hashToken(`pe_${"e".repeat(64)}`)]);
+      expect((await getVoiceNaturalness(id))?.fleet).toBe("online");
+      await pool.query("DELETE FROM post_eval_workers WHERE id = $1", [other.id]);
+
+      // Reports stop: once Core hasn't heard from the worker for a minute it is offline, whatever it last said.
+      await pool.query("UPDATE post_eval_workers SET last_seen_at = now() - interval '61 seconds' WHERE id = $1", [worker.id]);
+      expect(await listed()).toMatchObject({ status: "offline", scorerReason: null, scorerSince: null });
+      expect((await getVoiceNaturalness(id))?.fleet).toBe("offline");
+
+      // A claim means the worker's readiness check passed: the scorer is ok again.
+      expect((await send({ scorer: "unavailable", reason })).status).toBe(204);
+      const claim = (await claimAs(worker.auth))!;
+      expect(claim.id).toBe(id);
+      expect(await listed()).toMatchObject({ status: "busy", scorerReason: null, scorerSince: null });
+      const { rows: [stored] } = await pool.query("SELECT scorer_status, scorer_reason, scorer_since FROM post_eval_workers WHERE id = $1", [worker.id]);
+      expect(stored).toEqual({ scorer_status: "ok", scorer_reason: null, scorer_since: null });
+      expect((await report(claim, worker.auth, { released: true, reason: "worker-stopping" })).status).toBe(204);
+      expect(await listed()).toMatchObject({ status: "online" });
+
+      // So does a lease renewal, and a report of "ok".
+      for (const recover of ["renew", "ok"] as const) {
+        expect((await send({ scorer: "unavailable", reason })).status).toBe(204);
+        if (recover === "ok") expect((await send({ scorer: "ok", reason: "ignored", since })).status).toBe(204);
+        else {
+          await pool.query("UPDATE eval_voice_jobs SET available_at = now() WHERE eval_result_id = $1", [id]);
+          const renewing = (await claimAs(worker.auth))!;
+          await pool.query("UPDATE post_eval_workers SET scorer_status = 'unavailable' WHERE id = $1", [worker.id]);
+          expect((await fetch(`${base}/api/vox-eval-sondad/jobs/${renewing.id}/renew`, {
+            method: "POST", headers: { ...worker.auth, "X-Vox-Voice-Lease": renewing.lease },
+          })).status).toBe(204);
+          expect((await report(renewing, worker.auth, { released: true, reason: "worker-stopping" })).status).toBe(204);
+        }
+        const { rows: [row] } = await pool.query("SELECT scorer_status, scorer_reason, scorer_since FROM post_eval_workers WHERE id = $1", [worker.id]);
+        expect(row, recover).toEqual({ scorer_status: "ok", scorer_reason: null, scorer_since: null });
+      }
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
   it("marks exhausted claims without waiting behind a row another transaction holds", async () => {
     const worker = await liveWorker();
     const held = await seedJob();
@@ -559,6 +642,7 @@ describe.skipIf(!process.env.DATABASE_URL)("voice naturalness queue", () => {
     const routes: Array<[string, string]> = [
       ["GET", "/api/vox-eval-sondad/jobs/ready"], ["POST", claimPath], ["POST", `/api/vox-eval-sondad/jobs/${id}/renew`],
       ["GET", `/api/vox-eval-sondad/jobs/${id}/recordings/0`], ["POST", `/api/vox-eval-sondad/jobs/${id}/complete`],
+      ["POST", "/api/vox-eval-sondad/status"],
     ];
     // pg's pool.query checks a client out with a callback and returns it after
     // the one statement; a transaction holds one from pool.connect() with no

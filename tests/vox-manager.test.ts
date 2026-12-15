@@ -425,6 +425,18 @@ describe("naturalness scorer deployment", () => {
     expect(fs.existsSync(executed)).toBe(false);
   });
 
+  it("decides cutover by the worker's --check, never by the image's Docker HEALTHCHECK status", () => {
+    // The image's HEALTHCHECK reads unhealthy while Sonda is unavailable or
+    // busy; --check accepts a busy Sonda, so a deploy then must not be rolled
+    // back. The mock docker refuses any inspect format it doesn't know.
+    mockDeployment("vox-eval-sondad");
+    writeEnv(`VOX_SONDAD_TOKEN=${token}\n`);
+    const result = run(["vox_eval_sondad"], { env: { VM_EXISTS: "1" } });
+    expect(result.status).toBe(0);
+    expect(result.calls).toContain(`docker exec ${NEW_SERVICE_ID} node /app/sondad.mjs --check`);
+    expect(result.calls).not.toMatch(/Health|--health/);
+  });
+
   it("selects a private network and image digest from an alternate env file", () => {
     mockDeployment("vox-eval-sondad");
     const digest = `sha256:${"a".repeat(64)}`;

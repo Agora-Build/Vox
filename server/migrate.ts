@@ -100,6 +100,7 @@ const MIGRATIONS: Array<{ version: number; description: string; file: string | n
   { version: 74, description: "queue agent voice naturalness scoring", file: "0073_eval_voice_jobs.sql" },
   { version: 75, description: "manage Post-Eval workers and their credentials", file: "0074_post_eval_workers.sql" },
   { version: 76, description: "count Post-Eval job releases and fail jobs released too often", file: "0075_eval_voice_job_releases.sql" },
+  { version: 77, description: "record whether each Post-Eval worker's scorer is available", file: "0076_post_eval_worker_scorer_status.sql" },
 ];
 
 const TARGET_VERSION = MIGRATIONS[MIGRATIONS.length - 1].version;

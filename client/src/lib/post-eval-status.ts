@@ -1,4 +1,4 @@
-import type { PostEvalQueue } from "@shared/post-eval";
+import type { ManagedPostEvalWorker, PostEvalQueue, PostEvalWorker } from "@shared/post-eval";
 import type { VoiceNaturalness, VoiceReleaseReason, VoiceScorer } from "@shared/voice-naturalness";
 
 /** How long a finished job's page keeps polling for artifacts and scoring. */
@@ -41,6 +41,7 @@ export function voiceStatusText(voice: VoiceNaturalness): string {
   if (voice.status === "failed") return "Scoring failed after repeated attempts";
   if (voice.fleet === "none") return "Queued, but no Post-Eval worker is enabled to score it";
   if (voice.stalled) return "Queued again: the previous scoring attempt stopped responding";
+  if (voice.fleet === "scorer-unavailable") return "Queued; scoring is paused while the scorer is unavailable";
   if (voice.fleet === "offline") return "Queued; no Post-Eval worker is online right now";
   return "Queued for scoring";
 }
@@ -73,4 +74,40 @@ export function releasedOftenText(releasedOften: PostEvalQueue["releasedOften"])
   if (!releasedOften) return null;
   const { jobs, reason } = releasedOften;
   return `${jobs} ${jobs === 1 ? "job keeps" : "jobs keep"} being released: ${releaseReasons[reason] ?? reason}`;
+}
+
+/**
+ * When a worker's scorer became unavailable: the time of day when that was
+ * today, the date and time otherwise.
+ */
+function sinceText(since: string, now: Date): string {
+  const at = new Date(since);
+  return at.toDateString() === now.toDateString()
+    ? at.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })
+    : at.toLocaleString([], { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" });
+}
+
+/**
+ * A worker in contact whose scorer (Sonda) is unavailable, as the worker list
+ * shows it. Admins see since when and the worker's reason, e.g. "Online ·
+ * scorer unavailable since 14:05 — Sonda is not ready: ..."; everyone else
+ * sees only the state. Null for any other status.
+ */
+export function scorerUnavailableText(worker: PostEvalWorker | ManagedPostEvalWorker, now = new Date()): string | null {
+  if (worker.status !== "scorer-unavailable") return null;
+  const managed = worker as Partial<ManagedPostEvalWorker>;
+  const since = managed.scorerSince ? ` since ${sinceText(managed.scorerSince, now)}` : "";
+  const reason = managed.scorerReason ? ` — ${managed.scorerReason}` : "";
+  return `Online · scorer unavailable${since}${reason}`;
+}
+
+/**
+ * The fleet in one plain sentence when nothing is scoring: paused because the
+ * scorer is unavailable, as distinct from no worker being online at all. Null
+ * while any worker can score, and when no worker is enabled (the list says so).
+ */
+export function fleetSummaryText(workers: PostEvalWorker[]): string | null {
+  if (!workers.length || workers.some((worker) => worker.status === "online" || worker.status === "busy")) return null;
+  if (workers.some((worker) => worker.status === "scorer-unavailable")) return "Scoring is paused: the scorer is unavailable.";
+  return "No Post-Eval worker is online right now.";
 }

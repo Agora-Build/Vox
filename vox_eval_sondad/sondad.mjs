@@ -3,7 +3,7 @@ import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
 import { lookup as dnsLookup } from "node:dns/promises";
 import { createWriteStream } from "node:fs";
-import { mkdtemp, open, rm, stat } from "node:fs/promises";
+import { mkdtemp, open, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
 import { isIP } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -15,6 +15,29 @@ import { promisify } from "node:util";
 
 const run = promisify(execFile);
 export const VOX_JOB_PATH = "/api/vox-eval-sondad/jobs";
+/** Where the worker tells Core its scorer is unavailable (it claims nothing meanwhile). */
+export const STATUS_PATH = "/api/vox-eval-sondad/status";
+/**
+ * How often the worker reports an unavailable Sonda to Core: well within
+ * Core's 60 s contact window (POST_EVAL_ONLINE_SECONDS), so one lost report
+ * doesn't make it look offline.
+ */
+export const STATUS_INTERVAL_MS = 20_000;
+/** The longest reason the worker sends; Core stores at most this many characters. */
+export const STATUS_REASON_MAX = 200;
+/**
+ * The Docker HEALTHCHECK's file: the polling loop's last view of Sonda,
+ * written after every readiness check and lease renewal. `--health` reads it,
+ * so the health check makes no network call.
+ */
+export const HEALTH_FILE = join(tmpdir(), "vox-eval-sondad-health.json");
+/**
+ * After this long without an update the health file is stale: the loop is
+ * stuck. Longer than the loop's widest normal gap, its five-minute backoff
+ * plus one readiness check (a probe batch may take a minute); during a job,
+ * lease renewals keep the file fresh.
+ */
+export const HEALTH_STALE_MS = 10 * 60_000;
 
 // Sonda's batch UTMOS endpoint (Agora-Build/Sonda, src/acoustic_batch.rs and
 // src/main.rs score_utmos_batch). Scores from it are not comparable with the
@@ -760,13 +783,13 @@ export async function sondaReady(sonda, signal, { probe = true, busyIsReady = fa
  *   vox: URL; sonda: URL; auth: Record<string, string>; claim: any; stop: AbortSignal;
  *   sondaVersion?: string; log?: (line: string) => void;
  *   renewIntervalMs?: number; renewRetryMs?: number; completeRetryMs?: number;
- *   batchTimeout?: (speechSeconds: number) => number;
- * }} options
+ *   batchTimeout?: (speechSeconds: number) => number; onRenew?: () => Promise<void> | void;
+ * }} options `onRenew` runs after each renewed lease (the poll loop keeps the health file fresh with it)
  * @returns {Promise<{ outcome: "completed" | "failed" | "released" | "lease-lost"; reason?: string }>}
  */
 export async function work({ vox, sonda, auth, claim, stop, sondaVersion, log = console.error,
   renewIntervalMs = RENEW_INTERVAL_MS, renewRetryMs = RENEW_RETRY_MS, completeRetryMs = COMPLETE_RETRY_MS,
-  batchTimeout = batchTimeoutMs }) {
+  batchTimeout = batchTimeoutMs, onRenew }) {
   const lease = new AbortController();
   const jobTimeout = AbortSignal.timeout(JOB_TIMEOUT_MS);
   const signal = AbortSignal.any([stop, lease.signal, jobTimeout]);
@@ -777,6 +800,7 @@ export async function work({ vox, sonda, auth, claim, stop, sondaVersion, log = 
     while (!signal.aborted) {
       await delay(renewIntervalMs, undefined, { signal, ref: false });
       await renewLease(vox, `${jobPath}/renew`, headers, signal, renewRetryMs);
+      await onRenew?.();
     }
   })().catch((error) => {
     if (signal.aborted) return;
@@ -851,22 +875,129 @@ export async function work({ vox, sonda, auth, claim, stop, sondaVersion, log = 
 // The polling loop
 
 /**
+ * @typedef {{
+ *   failures: number; sondaReady?: boolean; sondaVerified?: boolean;
+ *   scorer?: { status: "ok" | "unavailable"; reason?: string; since: Date };
+ *   nextReport?: number; reportFailing?: boolean; healthFailing?: boolean;
+ * }} LoopState The polling loop's state: its backoff, Sonda's readiness, and
+ * the scorer status it reports to Core and writes to the health file.
+ */
+
+/**
+ * Write the health file `--health` reads: Sonda's state as the loop last saw
+ * it and when. Replaced atomically; a failure is logged once and never stops
+ * the worker (the file then goes stale, which reads as unhealthy).
+ * @param {string | undefined} file @param {LoopState} state @param {(line: string) => void} log
+ */
+async function writeHealth(file, state, log) {
+  if (!file || !state.scorer) return;
+  const { status, reason, since } = state.scorer;
+  const temp = `${file}.${process.pid}.tmp`;
+  try {
+    await writeFile(temp, JSON.stringify({
+      scorer: status, ...(reason ? { reason } : {}), since: since.toISOString(), updatedAt: new Date().toISOString(),
+    }), { mode: 0o600 });
+    await rename(temp, file);
+    state.healthFailing = false;
+  } catch (error) {
+    if (!state.healthFailing) log(`[vox-eval-sondad] Could not write the health file: ${describeError(error)}`);
+    state.healthFailing = true;
+  }
+}
+
+/**
+ * The Docker HEALTHCHECK (`sondad.mjs --health`), from the health file alone,
+ * with no network call: healthy when the loop last found Sonda ready and wrote
+ * the file within `staleMs`. Unhealthy when Sonda was unavailable (or busy) at
+ * the last readiness check, and when the file is missing (no check yet),
+ * unreadable or stale (the loop is stuck).
+ * @param {string} [file] @param {number} [now] @param {number} [staleMs]
+ * @returns {Promise<{ healthy: boolean; message: string }>}
+ */
+export async function checkHealth(file = HEALTH_FILE, now = Date.now(), staleMs = HEALTH_STALE_MS) {
+  let health;
+  try {
+    health = JSON.parse(await readFile(file, "utf8"));
+  } catch (error) {
+    const missing = /** @type {{ code?: unknown } | null} */ (error)?.code === "ENOENT";
+    return { healthy: false, message: missing ? "No Sonda readiness check yet" : `Health file unreadable: ${describeError(error)}` };
+  }
+  const updated = Date.parse(health?.updatedAt);
+  if (!Number.isFinite(updated) || (health.scorer !== "ok" && health.scorer !== "unavailable")) {
+    return { healthy: false, message: "Health file unreadable" };
+  }
+  if (now - updated > staleMs) return { healthy: false, message: `Stale: the worker last checked Sonda at ${health.updatedAt}` };
+  if (health.scorer !== "ok") {
+    return { healthy: false, message: `Sonda unavailable since ${health.since}: ${String(health.reason ?? "no reason given")}` };
+  }
+  return { healthy: true, message: `Sonda ready (checked at ${health.updatedAt})` };
+}
+
+/**
+ * Tell Core the scorer is unavailable, with the reason and since when. A
+ * failure (Core down, or an older Core without the route) is logged once
+ * until a report goes through.
+ * @param {{ vox: URL; auth: Record<string, string>; stop: AbortSignal; state: LoopState; log: (line: string) => void }} options
+ */
+async function reportScorer({ vox, auth, stop, state, log }) {
+  if (!state.scorer) return;
+  const { status, reason, since } = state.scorer;
+  try {
+    await request(vox, STATUS_PATH, {
+      method: "POST", headers: { ...auth, "Content-Type": "application/json" },
+      body: JSON.stringify({ scorer: status, ...(reason ? { reason } : {}), since: since.toISOString() }),
+    }, stop, 10_000);
+    state.reportFailing = false;
+  } catch (error) {
+    if (stop.aborted) return;
+    if (!state.reportFailing) log(`[vox-eval-sondad] Could not report the scorer's status to Core: ${describeError(error)}`);
+    state.reportFailing = true;
+  }
+}
+
+/**
+ * Wait `ms` before the next turn of the loop. A worker whose Sonda is
+ * unavailable claims nothing, so Core would stop hearing from it and show it
+ * offline, like a dead worker; while that lasts it reports the scorer's state
+ * at once and then every `statusIntervalMs`, however long the readiness
+ * backoff. Returns early when `stop` aborts.
+ * @param {number} ms
+ * @param {{ vox: URL; auth: Record<string, string>; stop: AbortSignal; state: LoopState;
+ *   log?: (line: string) => void; statusIntervalMs?: number }} options
+ */
+export async function rest(ms, { vox, auth, stop, state, log = console.error, statusIntervalMs = STATUS_INTERVAL_MS }) {
+  const until = Date.now() + ms;
+  for (;;) {
+    const unavailable = state.scorer?.status === "unavailable";
+    if (unavailable && Date.now() >= (state.nextReport ?? 0)) {
+      state.nextReport = Date.now() + statusIntervalMs;
+      await reportScorer({ vox, auth, stop, state, log });
+    }
+    const left = until - Date.now();
+    if (left <= 0 || stop.aborted) return;
+    const wait = unavailable ? Math.min(left, Math.max(1, (state.nextReport ?? 0) - Date.now())) : left;
+    await delay(wait, undefined, { signal: stop }).catch(() => {});
+  }
+}
+
+/**
  * One turn of the loop: claim only when Sonda is ready, score what was
  * claimed, and return how long to wait before the next turn. Sonda outages
  * and claim errors back off exponentially up to five minutes; a released job
  * waits only the idle delay, so it never slows the jobs behind it.
  * Sonda's batch route and model are verified with a probe at startup and
  * again after Sonda was unavailable (`state.sondaVerified`); before other
- * claims only its `/health` is read.
+ * claims only its `/health` is read. Each check's outcome is written to the
+ * health file, and a change between ready and unavailable is logged once.
  * @param {{
  *   vox: URL; sonda: URL; auth: Record<string, string>; stop: AbortSignal;
- *   state: { failures: number; sondaReady?: boolean; sondaVerified?: boolean }; log?: (line: string) => void;
+ *   state: LoopState; log?: (line: string) => void; healthFile?: string;
  *   ready?: (sonda: URL, signal: AbortSignal, options: { probe: boolean }) => Promise<{ device?: string | null }>;
  *   sondaVersion?: string; renewIntervalMs?: number; renewRetryMs?: number;
  *   batchTimeout?: (speechSeconds: number) => number;
  * }} options
  */
-export async function poll({ vox, sonda, auth, stop, state, log = console.error, ready = sondaReady, ...options }) {
+export async function poll({ vox, sonda, auth, stop, state, log = console.error, ready = sondaReady, healthFile, ...options }) {
   const backoff = () => Math.min(MAX_BACKOFF_MS, IDLE_DELAY_MS * 2 ** state.failures++);
   const probe = !state.sondaVerified;
   try {
@@ -879,13 +1010,26 @@ export async function poll({ vox, sonda, auth, stop, state, log = console.error,
     }
   } catch (error) {
     if (stop.aborted) return 0;
-    if (state.sondaReady !== false) log(`[vox-eval-sondad] Not claiming work: ${describeError(error)}`);
+    // sondaReady's own message ("Sonda is not ready: ..."), bounded for Core.
+    const reason = describeError(error).replace(/^InfraFailure: /, "").slice(0, STATUS_REASON_MAX);
+    if (state.scorer?.status !== "unavailable") {
+      log(`[vox-eval-sondad] Sonda is unavailable; not claiming work: ${reason}`);
+      state.scorer = { status: "unavailable", reason, since: new Date() };
+      state.nextReport = 0; // report to Core at once
+    } else {
+      state.scorer.reason = reason;
+    }
     state.sondaReady = false;
     state.sondaVerified = false;
+    await writeHealth(healthFile, state, log);
     return backoff();
   }
-  if (state.sondaReady === false) log("[vox-eval-sondad] Sonda is ready; claiming work again");
+  if (state.scorer?.status === "unavailable") {
+    log(`[vox-eval-sondad] Sonda is ready again (unavailable since ${state.scorer.since.toISOString()}); claiming work`);
+  }
+  if (state.scorer?.status !== "ok") state.scorer = { status: "ok", since: new Date() };
   state.sondaReady = true;
+  await writeHealth(healthFile, state, log);
 
   let claim;
   try {
@@ -904,7 +1048,8 @@ export async function poll({ vox, sonda, auth, stop, state, log = console.error,
     log("[vox-eval-sondad] Core returned a malformed claim");
     return backoff();
   }
-  const { outcome, reason } = await work({ vox, sonda, auth, claim, stop, log, ...options });
+  const { outcome, reason } = await work({ vox, sonda, auth, claim, stop, log, ...options,
+    onRenew: () => writeHealth(healthFile, state, log) });
   if (outcome === "released") {
     // A fixed pause, never the global backoff: Core holds the released job
     // back itself, so other jobs in the queue are taken at the normal pace.
@@ -918,6 +1063,14 @@ export async function poll({ vox, sonda, auth, stop, state, log = console.error,
 }
 
 async function main() {
+  // The Docker HEALTHCHECK: the health file only, before any setting is read
+  // or any address resolved.
+  if (process.argv[2] === "--health" && process.argv.length === 3) {
+    const { healthy, message } = await checkHealth();
+    console.log(`[vox-eval-sondad] ${message}`);
+    process.exitCode = healthy ? 0 : 1;
+    return;
+  }
   const vox = serviceUrl(process.env.VOX_SERVER || "https://vox.agora.build", "VOX_SERVER");
   const sonda = serviceUrl(process.env.SONDA_URL || "http://127.0.0.1:8765", "SONDA_URL");
   const token = process.env.VOX_SONDAD_TOKEN;
@@ -940,13 +1093,14 @@ async function main() {
       .catch((error) => { throw new Error(`Sonda readiness check failed: ${describeError(error)}`); });
     return;
   }
-  if (process.argv.length > 2) throw new Error("Usage: sondad.mjs [--check]");
+  if (process.argv.length > 2) throw new Error("Usage: sondad.mjs [--check | --health]");
   process.once("SIGTERM", () => stop.abort());
   process.once("SIGINT", () => stop.abort());
+  /** @type {LoopState} */
   const state = { failures: 0 };
   while (!stop.signal.aborted) {
-    const wait = await poll({ vox, sonda, auth: headers, stop: stop.signal, state, sondaVersion });
-    if (wait) await delay(wait, undefined, { signal: stop.signal }).catch(() => {});
+    const wait = await poll({ vox, sonda, auth: headers, stop: stop.signal, state, sondaVersion, healthFile: HEALTH_FILE });
+    await rest(wait, { vox, auth: headers, stop: stop.signal, state });
   }
 }
 

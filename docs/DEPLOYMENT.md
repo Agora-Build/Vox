@@ -398,7 +398,7 @@ The scorer has two parts on one GPU host: Sonda, which runs UTMOS, and the
 `vox-eval-sondad` worker, which takes jobs from Core and calls Sonda's batch
 endpoint. `vox-manager.sh` deploys only the worker; run Sonda yourself.
 
-1. Deploy Core with schema 76, recording artifact storage, and an aeval v0.5.6
+1. Deploy Core with schema 77, recording artifact storage, and an aeval v0.5.6
    daemon. As an admin, open **Console > Post-Eval**, create a named worker,
    and keep the one-time token for that host. Issue a separate token for each
    deployment. Core replicas share the workers and token hashes in PostgreSQL.
@@ -525,8 +525,10 @@ worker refuses to start otherwise and names the address it rejected.
 startup, and again after Sonda failed, it also checks the batch route and
 scores the probe batch, because `/health` stays green when `utmos.pt` cannot
 load. A failed check claims nothing; the worker backs off (up to five minutes)
-and logs once until Sonda answers again. The worker logs a warning when Sonda
-runs UTMOS on the CPU.
+and logs one line when Sonda becomes unavailable, with the reason, and one
+when it is ready again. The worker logs a warning when Sonda runs UTMOS on
+the CPU. How the worker reports Sonda's state while it runs is under
+[Sonda's health while the worker runs](#sondas-health-while-the-worker-runs).
 
 **Data flow.** Eval-run recordings from all completed jobs, private and
 organization jobs included, are sent to the Vox-managed Post-Eval workers,
@@ -607,6 +609,72 @@ Update that deployment's env file and run the manager again after rotation.
 Core releases its active job so another worker can claim it; that does not
 count toward the job's release cap.
 
+#### Sonda's health while the worker runs
+
+`vox-manager.sh` deploys only the worker, so Sonda's health is checked twice:
+before launch, by the worker's `--check` (Core's token and schema, Sonda's
+`/health`, the batch route and a probe batch; the manager keeps the running
+worker when it fails and restores it when the new one doesn't start), and
+while the worker runs, by the worker itself.
+
+- **Core is told.** A worker whose Sonda is unavailable (its readiness check
+  fails, or the probe finds Sonda's one batch slot busy) claims nothing, so
+  it would otherwise stop contacting Core and look like a dead worker. It
+  reports `POST /api/vox-eval-sondad/status` (`{scorer: "unavailable",
+  reason, since}`, authenticated with its token like its other calls) at once
+  and then every 20 s until Sonda is ready again. Core stores it on the worker
+  row (schema 77, `0076_post_eval_worker_scorer_status.sql`:
+  `post_eval_workers.scorer_status`, `scorer_reason`, `scorer_since`) and
+  counts the report as contact. The worker's next claim or lease renewal marks
+  the scorer available again. The reason is the worker's own error text,
+  bounded to 200 characters, without URLs.
+- **Console > Post-Eval.** For admins, such a worker reads
+  **Online · scorer unavailable since 14:05 — Sonda is not ready: ...** with
+  the worker's reason, not **Offline**; the page also says "Scoring is paused:
+  the scorer is unavailable." when no worker can score. Everyone else sees the
+  same state without the reason or the time, and a job waiting for scoring
+  reads "Queued; scoring is paused while the scorer is unavailable".
+  **Offline** still means Core hasn't heard from the worker for 60 s: the
+  worker (or its host) is down, stuck, or can't reach Core, whatever it last
+  reported.
+- **Docker health.** The image has a `HEALTHCHECK` (`node /app/sondad.mjs
+  --health`, every 30 s, 2-minute start period, 3 retries) that makes no
+  network call: it reads the file the worker's loop writes after every
+  readiness check and lease renewal (`/tmp/vox-eval-sondad-health.json`). The
+  container is **healthy** when the last check found Sonda ready and the file
+  is under 10 minutes old. It turns **unhealthy** after three failed health
+  checks in a row (about 90 s): Sonda unavailable or busy at the last check,
+  or the file missing or stale (the worker's loop is stuck). Read it with
+  `docker inspect --format '{{json .State.Health}}' vox-eval-sondad`.
+  Docker never restarts an unhealthy container by itself, and the manager
+  decides cutover by `--check`, never by this status: a deploy while Sonda is
+  briefly busy (which `--check` accepts) isn't rolled back, and the container
+  turns healthy at the first health check after the worker's next good
+  readiness check. A tool that restarts
+  unhealthy containers would only restart the worker while Sonda is down; it
+  doesn't fix Sonda.
+
+**Troubleshooting "scorer unavailable".** The worker is running and reaching
+Core; Sonda is the problem. The reason names it:
+
+1. `fetch failed (ECONNREFUSED)` or a timeout on `/health`: Sonda isn't
+   running or isn't where `SONDA_URL` points. Check `docker ps` and
+   `docker logs sonda`, and `curl -fsS http://127.0.0.1:8765/health` from the
+   worker's network (`VOX_SONDAD_NETWORK`).
+2. `/health did not answer as Sonda`: `SONDA_URL` reaches another service.
+3. `no UTMOS batch endpoint`: the Sonda build predates the batch route;
+   run a current `latest-cuda` image.
+4. The probe batch fails (`HTTP 500`, `no UTMOS score`): usually `utmos.pt`
+   can't load. Check that `/models` is readable by uid/gid 10001 and Sonda's
+   log.
+5. `HTTP 503` (busy): something else holds Sonda's one batch slot. Give each
+   worker its own Sonda; a brief busy at deploy (the manager's `--check`
+   probes too) clears at the worker's next check.
+
+`docker exec vox-eval-sondad node /app/sondad.mjs --check` runs the same
+checks on demand. The worker logs one line when Sonda becomes unavailable and
+one when it recovers (`docker logs vox-eval-sondad`).
+
 #### Verify on the GPU host
 
 1. **Sonda and its image.** `curl -fsS http://127.0.0.1:8765/health` returns
@@ -634,7 +702,13 @@ count toward the job's release cap.
    `-e SONDA_UTMOS_DEVICE=cpu` for the CPU run. Leaving the variable unset does
    not force the CPU, because the image sets `SONDA_UTMOS_DEVICE=auto`.
 5. **The worker.** `docker exec vox-eval-sondad node /app/sondad.mjs --check`
-   succeeds, and the worker's log has no "on the CPU" warning.
+   succeeds, the worker's log has no "on the CPU" warning, and after its
+   2-minute start period
+   `docker inspect --format '{{.State.Health.Status}}' vox-eval-sondad`
+   prints `healthy`. Stop Sonda for a minute: the worker logs that Sonda is
+   unavailable, the health status turns `unhealthy`, and **Console >
+   Post-Eval** shows the worker as online with its scorer unavailable rather
+   than offline. Start Sonda again and both recover.
 6. **End to end.** Run an EvalFlow with an agent reply and wait for artifact
    upload. In Job Details, **Agent Voice Naturalness** shows the score out of
    10, "N of M agent turns rated by UTMOS", per-turn scores, and beneath the

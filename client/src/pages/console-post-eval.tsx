@@ -11,14 +11,14 @@ import { Label } from "@/components/ui/label";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { useToast } from "@/hooks/use-toast";
 import { apiRequest, queryClient } from "@/lib/queryClient";
-import { releasedOftenText } from "@/lib/post-eval-status";
+import { fleetSummaryText, releasedOftenText, scorerUnavailableText } from "@/lib/post-eval-status";
 import type { ManagedPostEvalWorker, PostEvalQueue, PostEvalWorker } from "@shared/post-eval";
 import { VOICE_MAX_RELEASES } from "@shared/voice-naturalness";
 
 const fleetPath = "/api/post-eval/workers";
 const adminPath = "/api/admin/post-eval/workers";
 const queuePath = "/api/admin/post-eval/queue";
-const labels = { online: "Online", busy: "Scoring", offline: "Offline" };
+const labels = { online: "Online", busy: "Scoring", offline: "Offline", "scorer-unavailable": "Scorer unavailable" };
 
 type Change =
   | { action: "create"; name: string }
@@ -69,6 +69,8 @@ export default function ConsolePostEval({ isAdmin, userId }: { isAdmin: boolean;
     refetchInterval: 15000,
   });
   const released = releasedOftenText(queue.data?.releasedOften ?? null);
+  // Enabled workers only: an admin's list also has disabled ones.
+  const fleetSummary = workers ? fleetSummaryText(workers.filter((worker) => (worker as ManagedPostEvalWorker).enabled !== false)) : null;
   const retry = useMutation({
     mutationFn: async () => (await apiRequest("POST", `${queuePath}/retry-failed`)).json() as Promise<{ requeued: number }>,
     onSuccess: ({ requeued }) => {
@@ -105,7 +107,9 @@ export default function ConsolePostEval({ isAdmin, userId }: { isAdmin: boolean;
           : !workers?.length ? <p className="text-sm text-muted-foreground">
             {isAdmin ? "No workers have been created." : "No Vox-managed workers are enabled."}
           </p>
-          : <Table>
+          : <>{fleetSummary && <p className="mb-4 text-sm text-amber-600 dark:text-amber-400" data-testid="post-eval-fleet-summary">
+            {fleetSummary}
+          </p>}<Table>
             <TableHeader><TableRow>
               <TableHead>Name</TableHead>
               <TableHead>Status</TableHead>
@@ -115,9 +119,13 @@ export default function ConsolePostEval({ isAdmin, userId }: { isAdmin: boolean;
               const managed = isAdmin ? worker as ManagedPostEvalWorker : undefined;
               const label = managed && !managed.hasToken ? "Token revoked"
                 : managed && !managed.enabled ? "Disabled" : labels[worker.status];
+              const scorer = scorerUnavailableText(worker);
               return <TableRow key={worker.id}>
                 <TableCell className="font-medium">{worker.name}</TableCell>
-                <TableCell><Badge variant={label === "Online" || label === "Scoring" ? "outline" : "secondary"}>{label}</Badge></TableCell>
+                <TableCell>{scorer
+                  ? <span className="text-sm text-amber-600 dark:text-amber-400" data-testid={`post-eval-worker-status-${worker.id}`}>{scorer}</span>
+                  : <Badge variant={label === "Online" || label === "Scoring" ? "outline" : "secondary"}
+                    data-testid={`post-eval-worker-status-${worker.id}`}>{label}</Badge>}</TableCell>
                 {managed && <>
                   <TableCell className="whitespace-nowrap text-sm text-muted-foreground">
                     {managed.lastSeenAt ? new Date(managed.lastSeenAt).toLocaleString() : "Never"}
@@ -145,7 +153,7 @@ export default function ConsolePostEval({ isAdmin, userId }: { isAdmin: boolean;
                 </>}
               </TableRow>;
             })}</TableBody>
-          </Table>}
+          </Table></>}
       </CardContent>
     </Card>
 

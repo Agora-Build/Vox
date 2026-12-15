@@ -1,19 +1,24 @@
-import { test, expect, type Page } from "@playwright/test";
+import { test, expect, type APIRequestContext, type Page } from "@playwright/test";
 
 /**
  * Post-Eval in the console: how a job page describes agent voice naturalness
  * scoring that is waiting (never "in progress" for a claim that stopped
  * renewing), the scorer shown with a completed score, a job failed for being
- * released too often, and the admin's Retry failed action and repeated-release
- * warning on the Post-Eval page.
+ * released too often, the admin's Retry failed action and repeated-release
+ * warning on the Post-Eval page, and a worker whose scorer is unavailable
+ * (why and since when for admins; only that scoring is paused for others).
  */
 
 const BASE = "http://localhost:5000";
 
-async function login(page: Page) {
+// One at a time: a test below adds an enabled worker, and the first test's
+// expected text depends on whether one is enabled.
+test.describe.configure({ mode: "default" });
+
+async function login(page: Page, email = "admin@vox.local", password = "admin123456") {
   await page.goto(`${BASE}/login`);
-  await page.fill('input[type="email"]', "admin@vox.local");
-  await page.fill('input[type="password"]', "admin123456");
+  await page.fill('input[type="email"]', email);
+  await page.fill('input[type="password"]', password);
   await page.click('button[type="submit"]');
   await page.waitForURL(/console/);
 }
@@ -141,5 +146,51 @@ test("a completed score names the scorer that produced it, beneath the score", a
     await expect(line).toHaveAttribute("title", "Sonda ghcr.io/agora-build/sonda:v3.1.0-cuda");
   } finally {
     await pool.query("DELETE FROM eval_jobs WHERE id = $1", [jobId]);
+  }
+});
+
+async function newBasicUser(playwright: { request: { newContext: (o: { baseURL: string }) => Promise<APIRequestContext> } }) {
+  const admin = await playwright.request.newContext({ baseURL: BASE });
+  await admin.post("/api/auth/login", { data: { email: "admin@vox.local", password: "admin123456" } });
+  const stamp = `${Date.now()}${Math.floor(Math.random() * 1000)}`;
+  const email = `e2e-post-eval-${stamp}@example.com`;
+  const password = "TestPass123!";
+  const { token } = await (await admin.post("/api/admin/invite", { data: { email, plan: "basic" } })).json();
+  const api = await playwright.request.newContext({ baseURL: BASE });
+  expect((await api.post("/api/auth/register", { data: { username: `e2epe${stamp}`, password, token } })).ok()).toBe(true);
+  await Promise.all([admin.dispose(), api.dispose()]);
+  return { email, password };
+}
+
+test("a worker whose scorer is unavailable: admins see why and since when, everyone else that scoring is paused", async ({ page, browser, playwright }) => {
+  test.skip(!process.env.DATABASE_URL, "needs the dev DB");
+  test.setTimeout(90_000);
+  const { pool, jobId } = await seed({ status: "queued", attempts: 0 });
+  const reason = "Sonda is not ready: TypeError: fetch failed (ECONNREFUSED)";
+  const { rows: [worker] } = await pool.query(`
+    INSERT INTO post_eval_workers (name, token_hash, last_seen_at, scorer_status, scorer_reason, scorer_since)
+    VALUES ('E2E scorer down', md5(random()::text), now(), 'unavailable', $1, now() - interval '10 minutes') RETURNING id
+  `, [reason]);
+  const others = await browser.newContext();
+  try {
+    await login(page);
+    await page.goto(`${BASE}/console/post-eval`);
+    await expect(page.getByTestId(`post-eval-worker-status-${worker.id}`))
+      .toHaveText(new RegExp(`^Online · scorer unavailable since .+ — ${reason.replace(/[()]/g, "\\$&")}$`));
+    await expect(page.getByTestId("post-eval-fleet-summary")).toHaveText("Scoring is paused: the scorer is unavailable.");
+    await page.goto(`${BASE}/console/eval-jobs/${jobId}`);
+    await expect(page.getByText("Queued; scoring is paused while the scorer is unavailable")).toBeVisible();
+
+    const user = await newBasicUser(playwright);
+    const other = await others.newPage();
+    await login(other, user.email, user.password);
+    await other.goto(`${BASE}/console/post-eval`);
+    await expect(other.getByTestId(`post-eval-worker-status-${worker.id}`)).toHaveText("Online · scorer unavailable");
+    await expect(other.getByTestId("post-eval-fleet-summary")).toHaveText("Scoring is paused: the scorer is unavailable.");
+    await expect(other.getByText(/ECONNREFUSED|Sonda is not ready/)).toHaveCount(0);
+  } finally {
+    await others.close();
+    await pool.query("DELETE FROM eval_jobs WHERE id = $1", [jobId]);
+    await pool.query("DELETE FROM post_eval_workers WHERE id = $1", [worker.id]);
   }
 });

@@ -4,6 +4,7 @@ import { pipeline } from "node:stream/promises";
 import type { Express, Request, Response } from "express";
 import type { PoolClient } from "pg";
 import { z } from "zod";
+import { POST_EVAL_ONLINE_SECONDS, POST_EVAL_SCORER_REASON_MAX, postEvalWorkerStatusSchema } from "@shared/post-eval";
 import { recordingAnalyses } from "@shared/recording-analysis";
 import {
   agentSpeechSeconds, voiceCompletionSchema, voiceFailureSchema, voiceInputsSchema, voiceReleaseSchema,
@@ -126,11 +127,15 @@ export async function getVoiceNaturalness(resultId: number): Promise<VoiceNatura
       q.status = 'failed' AND q.releases >= $3 AS released_too_often,
       CASE WHEN NOT EXISTS (SELECT 1 FROM post_eval_workers w WHERE w.enabled) THEN 'none'
         WHEN EXISTS (SELECT 1 FROM post_eval_workers w WHERE w.enabled
-          AND w.last_seen_at > now() - interval '60 seconds') THEN 'online'
+          AND w.last_seen_at > now() - $4 * interval '1 second'
+          AND w.scorer_status IS DISTINCT FROM 'unavailable') THEN 'online'
+        -- In contact, but every such worker's scorer is unavailable: paused.
+        WHEN EXISTS (SELECT 1 FROM post_eval_workers w WHERE w.enabled
+          AND w.last_seen_at > now() - $4 * interval '1 second') THEN 'scorer-unavailable'
         ELSE 'offline' END AS fleet,
       q.result
     FROM eval_voice_jobs q WHERE q.eval_result_id = $1
-  `, [resultId, MAX_ATTEMPTS, VOICE_MAX_RELEASES]);
+  `, [resultId, MAX_ATTEMPTS, VOICE_MAX_RELEASES, POST_EVAL_ONLINE_SECONDS]);
   if (!row) return undefined;
   const { status, stalled, fleet, result } = row;
   if (status === "queued") return { status, stalled, fleet, result };
@@ -212,11 +217,33 @@ async function withWorker<T>(
   }
 }
 
+/**
+ * A claim or lease renewal: the worker is in contact, and its scorer is
+ * available (it claims only after Sonda's readiness check passes).
+ */
 async function recordContact(client: PoolClient, workerId: number) {
   await client.query(`
-    UPDATE post_eval_workers SET last_seen_at = now()
-    WHERE id = $1 AND (last_seen_at IS NULL OR last_seen_at <= now() - interval '15 seconds')
+    UPDATE post_eval_workers SET last_seen_at = now(), scorer_status = 'ok', scorer_reason = NULL, scorer_since = NULL
+    WHERE id = $1 AND (last_seen_at IS NULL OR last_seen_at <= now() - interval '15 seconds'
+      OR scorer_status IS DISTINCT FROM 'ok')
   `, [workerId]);
+}
+
+/**
+ * A worker's reason for an unavailable scorer as Core stores and shows it to
+ * admins: control characters and runs of whitespace become one space, any URL
+ * becomes `<url>` (the worker already removes them; a URL can carry
+ * credentials), at most POST_EVAL_SCORER_REASON_MAX characters; null when
+ * nothing is left.
+ */
+export function scorerReasonText(reason: string | undefined): string | null {
+  const text = (reason ?? "")
+    .replace(/\b[a-z][a-z0-9+.-]*:\/\/\S+/gi, "<url>")
+    // eslint-disable-next-line no-control-regex -- C0 and C1 control characters (Unicode Cc).
+    .replace(/[\x00-\x1f\x7f-\x9f\s]+/g, " ")
+    .trim()
+    .slice(0, POST_EVAL_SCORER_REASON_MAX);
+  return text || null;
 }
 
 async function currentClaim(client: PoolClient, workerId: number, req: Request) {
@@ -242,6 +269,37 @@ export function registerVoiceNaturalnessRoutes(app: Express) {
       if (ready) res.sendStatus(204);
     } catch (error) { next(error); }
   });
+  // While its scorer is unavailable a worker claims nothing, so without this
+  // Core would stop hearing from it and show it offline, like a dead worker.
+  app.post("/api/vox-eval-sondad/status", async (req, res, next) => {
+    try {
+      const status = await withWorker(req, res, async (client, workerId) => {
+        const report = postEvalWorkerStatusSchema.safeParse(req.body);
+        if (!report.success) return 400;
+        const unavailable = report.data.scorer === "unavailable";
+        const reason = unavailable ? scorerReasonText(report.data.reason) : null;
+        // The worker row is locked (withWorker): read what it said before.
+        const { rows: [before] } = await client.query<{ unavailable: boolean }>(`
+          SELECT scorer_status = 'unavailable' AND last_seen_at > now() - $2 * interval '1 second' AS unavailable
+          FROM post_eval_workers WHERE id = $1
+        `, [workerId, POST_EVAL_ONLINE_SECONDS]);
+        // since: the worker's own time, never in the future; without one, an
+        // outage already on record keeps its start.
+        await client.query(`
+          UPDATE post_eval_workers SET last_seen_at = now(), scorer_status = $2::text, scorer_reason = $3::text,
+            scorer_since = CASE WHEN $2::text = 'unavailable' THEN LEAST(COALESCE($4::timestamptz,
+              CASE WHEN scorer_status = 'unavailable' THEN scorer_since END, now()), now()) END
+          WHERE id = $1
+        `, [workerId, report.data.scorer, reason, unavailable ? report.data.since ?? null : null]);
+        if (unavailable && !before?.unavailable) {
+          console.warn(`[post-eval] Worker ${workerId} reports its scorer unavailable: ${reason ?? "no reason given"}`);
+        }
+        return 204;
+      });
+      if (status) res.sendStatus(status);
+    } catch (error) { next(error); }
+  });
+
   app.post(`${base}/claim`, async (req, res, next) => {
     try {
       const lease = randomUUID();

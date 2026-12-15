@@ -1,11 +1,14 @@
 import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import { previewArtifact } from "../server/artifact-preview";
+import { POST_EVAL_ONLINE_SECONDS, POST_EVAL_SCORER_REASON_MAX, postEvalWorkerStatusSchema } from "../shared/post-eval";
 import {
   VOICE_FAILURE_REASONS, VOICE_RELEASE_REASONS, VOICE_SCORER_ID, VOICE_SONDA_VERSION_PATTERN,
   voiceFailureSchema, voiceReleaseSchema, voiceScorerSchema,
 } from "../shared/voice-naturalness";
-import { FFMPEG_DEMUXERS, SCORER_ID, SONDA_VERSION_PATTERN } from "../vox_eval_sondad/sondad.mjs";
+import {
+  FFMPEG_DEMUXERS, SCORER_ID, SONDA_VERSION_PATTERN, STATUS_INTERVAL_MS, STATUS_PATH, STATUS_REASON_MAX,
+} from "../vox_eval_sondad/sondad.mjs";
 
 /**
  * vox-eval-sondad (plain JavaScript, its own image) repeats constants Core
@@ -64,6 +67,16 @@ describe("vox-eval-sondad and Core agree", () => {
     expect(VOICE_FAILURE_REASONS).toContain("released-too-often");
     expect(used.has("released-too-often")).toBe(false);
     expect(voiceFailureSchema.safeParse({ failed: true, reason: "released-too-often" }).success).toBe(false);
+  });
+
+  it("on the scorer status report: its route, a report Core accepts, and an interval within Core's contact window", () => {
+    expect(readFileSync("server/voice-naturalness.ts", "utf8")).toContain(`app.post("${STATUS_PATH}"`);
+    expect(postEvalWorkerStatusSchema.safeParse({
+      scorer: "unavailable", reason: "x".repeat(STATUS_REASON_MAX), since: new Date().toISOString(),
+    }).success).toBe(true);
+    expect(STATUS_REASON_MAX).toBeLessThanOrEqual(POST_EVAL_SCORER_REASON_MAX);
+    // One lost report must not make a worker whose scorer is down look offline.
+    expect(2 * STATUS_INTERVAL_MS).toBeLessThan(POST_EVAL_ONLINE_SECONDS * 1000);
   });
 
   it("on the recording containers: every audio extension Core queues has a demuxer on the worker's FFmpeg list", () => {

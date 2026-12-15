@@ -8,10 +8,11 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
+import { postEvalWorkerStatusSchema } from "../shared/post-eval";
 import {
-  BATCH_PATH, batchTimeoutMs, checkSondaUrl, combineParts, describeError, downloadRecording, InfraFailure,
-  isPrivateAddress, JobFailure, MAX_BATCH_FRAMES, planBatches, poll, renewLease, SCORER_ID, scorerFor, sondaReady,
-  SPEECH_RATE, toTenPointScale, turnScore, validateClaim, windowCount, work,
+  BATCH_PATH, batchTimeoutMs, checkHealth, checkSondaUrl, combineParts, describeError, downloadRecording, HEALTH_FILE,
+  HEALTH_STALE_MS, InfraFailure, isPrivateAddress, JobFailure, MAX_BATCH_FRAMES, planBatches, poll, renewLease, rest,
+  SCORER_ID, scorerFor, sondaReady, SPEECH_RATE, STATUS_PATH, toTenPointScale, turnScore, validateClaim, windowCount, work,
 } from "../vox_eval_sondad/sondad.mjs";
 
 /**
@@ -252,6 +253,105 @@ describe("Core and Sonda over HTTP", () => {
     expect(await poll(options)).toBe(5000); // idle: Core had nothing to claim
     expect(core.calls.map((call) => call.path)).toEqual(["/api/vox-eval-sondad/jobs/claim"]);
     expect(state.failures).toBe(0);
+  });
+
+  it("reports an unavailable Sonda to Core with its reason through the backoff, and stops once Sonda is ready", async () => {
+    let ready = false;
+    const isReady = async () => {
+      if (!ready) throw new InfraFailure("scorer-unavailable", "Sonda is not ready: TypeError: fetch failed (ECONNREFUSED)");
+      return {};
+    };
+    core.routes.set(`POST ${STATUS_PATH}`, status(204));
+    core.routes.set("POST /api/vox-eval-sondad/jobs/claim", status(204));
+    const healthFile = join(temp, "health.json");
+    const stop = new AbortController().signal;
+    const state = { failures: 0 };
+    const options = { vox: core.url, sonda: sonda.url, auth, stop, state, log, ready: isReady, healthFile };
+    const reports = () => core.calls.filter((call) => call.path === STATUS_PATH).map((call) => JSON.parse(call.body));
+    const before = Date.now();
+    expect(await poll(options)).toBe(5000);
+    // The wait before the next check: a report at once, then one per interval, however long the backoff.
+    await rest(250, { vox: core.url, auth, stop, state, log, statusIntervalMs: 100 });
+    expect(reports()).toHaveLength(3);
+    const reason = "Sonda is not ready: TypeError: fetch failed (ECONNREFUSED)";
+    expect(reports()[0]).toEqual({ scorer: "unavailable", reason, since: expect.any(String) });
+    expect(postEvalWorkerStatusSchema.safeParse(reports()[0]).success).toBe(true);
+    expect(core.calls.find((call) => call.path === STATUS_PATH)!.headers.authorization).toBe(auth.Authorization);
+    const since = reports()[0].since;
+    expect(Date.parse(since)).toBeGreaterThanOrEqual(before);
+    expect(await checkHealth(healthFile)).toEqual({ healthy: false, message: `Sonda unavailable since ${since}: ${reason}` });
+
+    // Still down: the backoff grows, the outage keeps its start, and nothing more is logged.
+    expect(await poll(options)).toBe(10_000);
+    await rest(150, { vox: core.url, auth, stop, state, log, statusIntervalMs: 100 });
+    expect(reports().map((body) => body.since)).toEqual([since, since, since, since, since]);
+    expect(core.calls.filter((call) => call.path.endsWith("/claim"))).toEqual([]);
+    expect(logs).toEqual([`[vox-eval-sondad] Sonda is unavailable; not claiming work: ${reason}`]);
+
+    // Sonda is back: one line, a claim (which tells Core the scorer is ok), and no more reports.
+    ready = true;
+    const reported = reports().length;
+    expect(await poll(options)).toBe(5000);
+    await rest(250, { vox: core.url, auth, stop, state, log, statusIntervalMs: 100 });
+    expect(reports()).toHaveLength(reported);
+    expect(core.calls.filter((call) => call.path.endsWith("/claim"))).toHaveLength(1);
+    expect(logs).toHaveLength(2);
+    expect(logs[1]).toBe(`[vox-eval-sondad] Sonda is ready again (unavailable since ${since}); claiming work`);
+    expect((await checkHealth(healthFile)).healthy).toBe(true);
+  });
+
+  it("logs a failed status report once until one goes through, and reports a new outage at once", async () => {
+    let answer = 503;
+    core.routes.set(`POST ${STATUS_PATH}`, (_req, res) => { res.statusCode = answer; res.end(); });
+    core.routes.set("POST /api/vox-eval-sondad/jobs/claim", status(204));
+    const stop = new AbortController().signal;
+    const state = { failures: 0 };
+    let ready = false;
+    const options = { vox: core.url, sonda: sonda.url, auth, stop, state, log,
+      ready: async () => { if (!ready) throw new InfraFailure("scorer-unavailable", "Sonda is not ready: HttpError: HTTP 503"); return {}; } };
+    const reports = () => core.calls.filter((call) => call.path === STATUS_PATH).length;
+    await poll(options);
+    await rest(150, { vox: core.url, auth, stop, state, log, statusIntervalMs: 50 });
+    expect(reports()).toBeGreaterThanOrEqual(3);
+    expect(logs.filter((line) => line.includes("Could not report the scorer's status to Core: HttpError: HTTP 503"))).toHaveLength(1);
+    answer = 204;
+    await rest(60, { vox: core.url, auth, stop, state, log, statusIntervalMs: 50 });
+    answer = 503;
+    await rest(60, { vox: core.url, auth, stop, state, log, statusIntervalMs: 50 });
+    expect(logs.filter((line) => line.includes("Could not report"))).toHaveLength(2);
+
+    // Ready, then down again: the new outage is reported without waiting for the interval.
+    answer = 204;
+    ready = true;
+    await poll(options);
+    ready = false;
+    await poll(options);
+    const count = reports();
+    await rest(10, { vox: core.url, auth, stop, state, log, statusIntervalMs: 60_000 });
+    expect(reports()).toBe(count + 1);
+  });
+
+  it("keeps the health file fresh with each lease renewal while a job runs", async () => {
+    const healthFile = join(temp, "renew-health.json");
+    const updates: number[] = [];
+    core.routes.set("POST /api/vox-eval-sondad/jobs/claim", (_req, res) => { res.setHeader("Content-Type", "application/json"); res.end(JSON.stringify(claim())); });
+    core.routes.set(`POST ${jobPath}/renew`, status(204));
+    core.routes.set(`POST ${jobPath}/complete`, status(204));
+    // The download takes 300 ms, then storage fails: the job is released.
+    core.routes.set(`GET ${jobPath}/recordings/0`, async (_req, res) => {
+      for (let i = 0; i < 3; i++) {
+        await new Promise((resolve) => setTimeout(resolve, 100));
+        updates.push(Date.parse(JSON.parse(await readFile(healthFile, "utf8")).updatedAt));
+      }
+      res.statusCode = 503; res.end();
+    });
+    const started = Date.now();
+    expect(await poll({ vox: core.url, sonda: sonda.url, auth, stop: new AbortController().signal, state: { failures: 0 }, log,
+      ready: async () => ({}), healthFile, renewIntervalMs: 20, renewRetryMs: 10 })).toBe(5000);
+    // Written at the readiness check, then again by renewals while the download ran.
+    expect(updates[2]).toBeGreaterThanOrEqual(started + 150);
+    expect(updates[2]).toBeGreaterThan(updates[0]);
+    expect((await checkHealth(healthFile)).healthy).toBe(true);
   });
 
   it("releases a job when storage is down, without counting an attempt or raising the backoff", async () => {
@@ -644,6 +744,52 @@ describe("Core and Sonda over HTTP", () => {
     expect(await sondaReady(sonda.url, signal, { busyIsReady: true })).toEqual({});
     serveBatches(() => ({ body: sondaReport({ 0: okTurn(55) }, "cpu") }));
     expect(await sondaReady(sonda.url, signal)).toEqual({ device: "cpu" });
+  });
+});
+
+describe("Docker health check (--health)", () => {
+  let dir: string;
+  beforeAll(async () => { dir = await mkdtemp(join(tmpdir(), "sondad-health-")); });
+  afterAll(async () => { await rm(dir, { recursive: true, force: true }); });
+  const health = (fields: Record<string, unknown>) => JSON.stringify({ since: "2026-12-15T10:00:00.000Z", ...fields });
+
+  it("is healthy only while the loop's last check found Sonda ready and its file is fresh", async () => {
+    const file = join(dir, "health.json");
+    const now = Date.parse("2026-12-15T10:30:00.000Z");
+    const at = (msAgo: number) => new Date(now - msAgo).toISOString();
+    expect(await checkHealth(file, now)).toEqual({ healthy: false, message: "No Sonda readiness check yet" });
+    await writeFile(file, health({ scorer: "ok", updatedAt: at(5000) }));
+    expect(await checkHealth(file, now)).toEqual({ healthy: true, message: `Sonda ready (checked at ${at(5000)})` });
+    await writeFile(file, health({ scorer: "ok", updatedAt: at(HEALTH_STALE_MS) }));
+    expect((await checkHealth(file, now)).healthy).toBe(true);
+    // The loop stopped writing: stuck, whatever Sonda last was.
+    await writeFile(file, health({ scorer: "ok", updatedAt: at(HEALTH_STALE_MS + 1) }));
+    expect(await checkHealth(file, now)).toEqual({ healthy: false, message: `Stale: the worker last checked Sonda at ${at(HEALTH_STALE_MS + 1)}` });
+    await writeFile(file, health({ scorer: "unavailable", reason: "Sonda is not ready: HttpError: HTTP 503", updatedAt: at(1000) }));
+    expect(await checkHealth(file, now)).toEqual({
+      healthy: false, message: "Sonda unavailable since 2026-12-15T10:00:00.000Z: Sonda is not ready: HttpError: HTTP 503",
+    });
+    for (const bad of ["{", "null", health({ scorer: "ok" }), health({ scorer: "maybe", updatedAt: at(0) })]) {
+      await writeFile(file, bad);
+      expect((await checkHealth(file, now)).healthy, bad).toBe(false);
+    }
+  });
+
+  it("runs from the image's HEALTHCHECK without any setting, exiting 0 only when healthy", async () => {
+    // HEALTH_FILE is in the OS temp dir; point TMPDIR at a test dir.
+    expect(HEALTH_FILE).toBe(join(tmpdir(), "vox-eval-sondad-health.json"));
+    const file = join(dir, "vox-eval-sondad-health.json");
+    const check = () => promisify(execFile)(process.execPath, ["vox_eval_sondad/sondad.mjs", "--health"], {
+      env: { PATH: process.env.PATH, TMPDIR: dir }, timeout: 10_000,
+    }).then(({ stdout }) => ({ code: 0, stdout }), (error) => ({ code: error.code, stdout: String(error.stdout) }));
+    await writeFile(file, health({ scorer: "ok", updatedAt: new Date().toISOString() }));
+    expect(await check()).toMatchObject({ code: 0, stdout: expect.stringContaining("Sonda ready") });
+    await writeFile(file, health({ scorer: "unavailable", reason: "Sonda is not ready", updatedAt: new Date().toISOString() }));
+    expect(await check()).toMatchObject({ code: 1, stdout: expect.stringContaining("Sonda unavailable since") });
+    await rm(file);
+    expect(await check()).toMatchObject({ code: 1, stdout: expect.stringContaining("No Sonda readiness check yet") });
+    const dockerfile = readFileSync("vox_eval_sondad/Dockerfile", "utf8");
+    expect(dockerfile).toMatch(/^HEALTHCHECK .*\\\n\s+CMD \["node", "\/app\/sondad\.mjs", "--health"\]$/m);
   });
 });
 

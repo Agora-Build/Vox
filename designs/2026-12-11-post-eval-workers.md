@@ -78,6 +78,17 @@ admin queue card shows how many waiting jobs were released three or more times
 and their most common recent reason; job pages show only that such a job failed
 for reasons outside its recording.
 
+Update (2026-12-15, Sonda's health while running): checking Sonda before each
+claim meant a worker with Sonda down stopped contacting Core and read
+"offline", like a dead worker. While Sonda is unavailable the worker now
+reports that to Core every 20 s, with a bounded reason and since when; Core
+stores it on the worker row and counts it as contact, and a claim or renewal
+clears it. Admins see the worker online with its scorer unavailable and why;
+others see only that scoring is paused. The worker's image has a Docker
+health check that reads the loop's last view of Sonda from a file, with no
+network call; the manager still decides cutover by `--check`. Vox-manager
+deploys only the worker, never Sonda (owner decision).
+
 ## Data flow
 
 Recordings stay in the job creator's artifact storage. The worker downloads

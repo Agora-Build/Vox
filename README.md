@@ -113,7 +113,10 @@ produced them. A job the worker hands back because of an outage (Sonda or
 storage unavailable) waits longer each time, 1 minute doubling to at most an
 hour, and fails only after 20 such releases, about 14 hours of continuous
 failure. Admins see jobs released repeatedly on **Console > Post-Eval**, where
-**Retry failed** gives them a fresh run (#306). See [Agent Voice Naturalness](docs/DEPLOYMENT.md#agent-voice-naturalness).
+**Retry failed** gives them a fresh run (#306). While Sonda is unavailable the
+worker claims nothing but keeps telling Core so: the page shows it online with
+its scorer unavailable (admins see why and since when), not offline, and its
+Docker health check reads unhealthy. See [Agent Voice Naturalness](docs/DEPLOYMENT.md#agent-voice-naturalness).
 
 **Where eval recordings go.** Eval-run recordings from all completed jobs,
 private and organization jobs included, are sent to the Vox-managed Post-Eval

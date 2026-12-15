@@ -155,8 +155,13 @@ export interface VoiceNaturalness {
   status: "queued" | "running" | "completed" | "failed";
   /** Queued again because the previous claim stopped renewing its lease. */
   stalled?: boolean;
-  /** Post-Eval fleet for a job still waiting: none enabled, enabled but not in contact, or in contact. */
-  fleet?: "none" | "offline" | "online";
+  /**
+   * Post-Eval fleet for a job still waiting: none enabled, enabled but not in
+   * contact, in contact, or in contact but every such worker reports its
+   * scorer (Sonda) unavailable — scoring is paused. Never names a worker or
+   * the reason (those are for admins).
+   */
+  fleet?: "none" | "offline" | "online" | "scorer-unavailable";
   /**
    * Why a failed job failed, when Core decided it: only `released-too-often`.
    * The worker's per-job reasons are logged, not stored, and release details

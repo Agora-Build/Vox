@@ -1,6 +1,6 @@
 import type { Express } from "express";
 import { z } from "zod";
-import type { ManagedPostEvalWorker, PostEvalQueue } from "@shared/post-eval";
+import { POST_EVAL_ONLINE_SECONDS, type ManagedPostEvalWorker, type PostEvalQueue } from "@shared/post-eval";
 import { VOICE_MAX_ATTEMPTS, VOICE_RELEASE_WARNING, type VoiceReleaseReason } from "@shared/voice-naturalness";
 import { requireAdmin, requireAuth } from "./auth";
 import { generateSecureToken, hashToken, pool } from "./storage";
@@ -12,19 +12,31 @@ const changeSchema = z.discriminatedUnion("action", [
   z.object({ action: z.literal("revoke") }),
 ]);
 
+/**
+ * The workers and their status. A worker in contact whose last report says
+ * its scorer is unavailable is `scorer-unavailable`, with the reason and
+ * since when; once Core hasn't heard from it within POST_EVAL_ONLINE_SECONDS
+ * it is `offline` like any other, whatever it last reported.
+ */
 async function listWorkers(onlyEnabled: boolean) {
   const { rows } = await pool.query<ManagedPostEvalWorker>(`
-    SELECT w.id, w.name, w.enabled, w.token_hash IS NOT NULL AS "hasToken",
-      w.last_seen_at AS "lastSeenAt",
-      CASE WHEN NOT w.enabled THEN 'offline'
-        WHEN EXISTS (SELECT 1 FROM eval_voice_jobs q WHERE q.worker_id = w.id
-          AND q.status = 'running' AND q.lease_until > now()) THEN 'busy'
-        WHEN w.last_seen_at > now() - interval '60 seconds' THEN 'online'
-        ELSE 'offline' END AS status
-    FROM post_eval_workers w
-    WHERE NOT $1::boolean OR w.enabled
-    ORDER BY w.name, w.id
-  `, [onlyEnabled]);
+    WITH listed AS (
+      SELECT w.*,
+        CASE WHEN NOT w.enabled THEN 'offline'
+          WHEN EXISTS (SELECT 1 FROM eval_voice_jobs q WHERE q.worker_id = w.id
+            AND q.status = 'running' AND q.lease_until > now()) THEN 'busy'
+          WHEN w.last_seen_at > now() - $2 * interval '1 second' THEN
+            CASE WHEN w.scorer_status = 'unavailable' THEN 'scorer-unavailable' ELSE 'online' END
+          ELSE 'offline' END AS status
+      FROM post_eval_workers w
+      WHERE NOT $1::boolean OR w.enabled
+    )
+    SELECT id, name, enabled, token_hash IS NOT NULL AS "hasToken", last_seen_at AS "lastSeenAt", status,
+      CASE WHEN status = 'scorer-unavailable' THEN scorer_reason END AS "scorerReason",
+      CASE WHEN status = 'scorer-unavailable' THEN scorer_since END AS "scorerSince"
+    FROM listed
+    ORDER BY name, id
+  `, [onlyEnabled, POST_EVAL_ONLINE_SECONDS]);
   return rows;
 }
 
@@ -108,6 +120,7 @@ export function registerPostEvalWorkerRoutes(app: Express) {
   app.get("/api/post-eval/workers", requireAuth, async (_req, res, next) => {
     try {
       const workers = await listWorkers(true);
+      // Status only: a scorer's reason and since when are for admins.
       res.set("Cache-Control", "private, no-store").json(workers.map(({ id, name, status }) => ({ id, name, status })));
     } catch (error) { next(error); }
   });

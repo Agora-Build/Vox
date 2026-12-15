@@ -1,5 +1,8 @@
 import { describe, expect, it } from "vitest";
-import { jobDetailRefetchInterval, POST_COMPLETION_POLL_MS, releasedOftenText, scorerText, voiceStatusText } from "../client/src/lib/post-eval-status";
+import {
+  fleetSummaryText, jobDetailRefetchInterval, POST_COMPLETION_POLL_MS, releasedOftenText, scorerText, scorerUnavailableText, voiceStatusText,
+} from "../client/src/lib/post-eval-status";
+import type { ManagedPostEvalWorker, PostEvalWorker } from "../shared/post-eval";
 import type { VoiceNaturalness, VoiceScorer } from "../shared/voice-naturalness";
 
 const scorer: VoiceScorer = { id: "sonda-utmos-batch-v1", schemaVersion: "1.0", model: "UTMOS22 Strong", device: "cuda" };
@@ -29,6 +32,7 @@ describe("job page polling", () => {
     expect(jobDetailRefetchInterval(voice({ status: "running" }), now, now)).toBe(10000);
     expect(jobDetailRefetchInterval(voice({ status: "queued", fleet: "online" }), now, now)).toBe(10000);
     expect(jobDetailRefetchInterval(voice({ status: "queued", fleet: "offline" }), now, now)).toBe(10000);
+    expect(jobDetailRefetchInterval(voice({ status: "queued", fleet: "scorer-unavailable" }), now, now)).toBe(10000);
     expect(jobDetailRefetchInterval(voice({ status: "queued", fleet: "none" }), now, now)).toBe(false);
     expect(jobDetailRefetchInterval(voice({ status: "completed" }), now, now)).toBe(false);
     expect(jobDetailRefetchInterval(voice({ status: "failed" }), now, now)).toBe(false);
@@ -50,6 +54,8 @@ describe("voice scoring status text", () => {
     expect(voiceStatusText({ status: "queued", stalled: true, fleet: "none", result: null }))
       .toBe("Queued, but no Post-Eval worker is enabled to score it");
     expect(voiceStatusText({ status: "queued", fleet: "offline", result: null })).toBe("Queued; no Post-Eval worker is online right now");
+    expect(voiceStatusText({ status: "queued", fleet: "scorer-unavailable", result: null }))
+      .toBe("Queued; scoring is paused while the scorer is unavailable");
     expect(voiceStatusText({ status: "queued", fleet: "online", result: null })).toBe("Queued for scoring");
     expect(voiceStatusText({ status: "failed", result: null })).toBe("Scoring failed after repeated attempts");
     expect(voiceStatusText({ status: "failed", failureReason: "released-too-often", result: null }))
@@ -72,5 +78,35 @@ describe("voice scoring status text", () => {
     expect(scorerText({ ...scorer, device: "mixed" })).toBe("UTMOS22 Strong · sonda-utmos-batch-v1 · CUDA and CPU");
     expect(scorerText({ ...scorer, device: null })).toBe("UTMOS22 Strong · sonda-utmos-batch-v1");
     expect(scorerText(undefined)).toBeNull();
+  });
+});
+
+describe("Post-Eval worker list", () => {
+  const worker = (status: PostEvalWorker["status"], id = 1): PostEvalWorker => ({ id, name: `Vox GPU ${id}`, status });
+
+  it("shows admins why and since when a worker's scorer is unavailable, and everyone else only that it is", () => {
+    const now = new Date("2026-12-15T15:00:00");
+    const since = new Date("2026-12-15T14:05:00");
+    const managed: ManagedPostEvalWorker = {
+      ...worker("scorer-unavailable"), enabled: true, hasToken: true, lastSeenAt: now.toISOString(),
+      scorerReason: "Sonda is not ready: TypeError: fetch failed (ECONNREFUSED)", scorerSince: since.toISOString(),
+    };
+    const time = since.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+    expect(scorerUnavailableText(managed, now))
+      .toBe(`Online · scorer unavailable since ${time} — Sonda is not ready: TypeError: fetch failed (ECONNREFUSED)`);
+    // Since another day: the date as well.
+    const earlier = new Date("2026-12-13T09:30:00");
+    expect(scorerUnavailableText({ ...managed, scorerSince: earlier.toISOString(), scorerReason: null }, now))
+      .toBe(`Online · scorer unavailable since ${earlier.toLocaleString([], { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" })}`);
+    expect(scorerUnavailableText(worker("scorer-unavailable"), now)).toBe("Online · scorer unavailable");
+    for (const status of ["online", "busy", "offline"] as const) expect(scorerUnavailableText({ ...managed, status }, now)).toBeNull();
+  });
+
+  it("says in plain words whether scoring is paused for the scorer or no worker is online", () => {
+    expect(fleetSummaryText([])).toBeNull();
+    expect(fleetSummaryText([worker("online"), worker("scorer-unavailable", 2)])).toBeNull();
+    expect(fleetSummaryText([worker("busy"), worker("offline", 2)])).toBeNull();
+    expect(fleetSummaryText([worker("scorer-unavailable"), worker("offline", 2)])).toBe("Scoring is paused: the scorer is unavailable.");
+    expect(fleetSummaryText([worker("offline"), worker("offline", 2)])).toBe("No Post-Eval worker is online right now.");
   });
 });
