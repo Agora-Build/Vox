@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { Transform } from "node:stream";
 import { pipeline } from "node:stream/promises";
-import type { Express, Request, Response } from "express";
+import express, { type Express, type Request, type Response } from "express";
 import type { PoolClient } from "pg";
 import { z } from "zod";
 import { POST_EVAL_ONLINE_SECONDS, POST_EVAL_SCORER_REASON_MAX, postEvalWorkerStatusSchema } from "@shared/post-eval";
@@ -278,6 +278,29 @@ async function leaseRemainingMs(resultId: number, lease: string, workerId: numbe
       AND q.lease_until > now() AND w.enabled
   `, [resultId, lease, workerId]);
   return row?.ms;
+}
+
+/**
+ * The largest completion a worker can send: a score (or null) for each of up
+ * to VOICE_MAX_TURNS turns in each of up to VOICE_MAX_RECORDINGS recordings.
+ * JSON.stringify writes a 0-10 score in at most 24 characters
+ * ("0.0000012345678901234567"), 25 with its comma; two brackets per
+ * recording, and 4 KiB for the scorer and the rest. About 4.8 MiB.
+ */
+export const VOICE_COMPLETION_BODY_LIMIT = VOICE_MAX_RECORDINGS * (VOICE_MAX_TURNS * 25 + 2) + 4096;
+/** Every other worker body: a status report (reason ≤ 200 characters), or none. */
+export const VOICE_WORKER_BODY_LIMIT = 16 * 1024;
+
+/**
+ * JSON parsers for the worker routes, mounted ahead of Core's general 50 MB
+ * parser (server/index.ts) so a body over its route's limit is refused with
+ * 413 before the worker's token is checked: the completion route (which also
+ * takes releases and failures) up to VOICE_COMPLETION_BODY_LIMIT, every
+ * other route VOICE_WORKER_BODY_LIMIT.
+ */
+export function registerVoiceWorkerBodyParsers(app: Express) {
+  app.use("/api/vox-eval-sondad/jobs/:id/complete", express.json({ limit: VOICE_COMPLETION_BODY_LIMIT }));
+  app.use("/api/vox-eval-sondad", express.json({ limit: VOICE_WORKER_BODY_LIMIT }));
 }
 
 export function registerVoiceNaturalnessRoutes(app: Express) {
