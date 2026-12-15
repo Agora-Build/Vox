@@ -658,6 +658,13 @@ while the worker runs, by the worker itself.
   checks in a row (about 90 s): Sonda unavailable or busy at the last check,
   or the file missing or stale (the worker's loop is stuck). Read it with
   `docker inspect --format '{{json .State.Health}}' vox-eval-sondad`.
+  While a job runs, no readiness check happens, and each lease renewal
+  (every 25 s) refreshes the file with the last check's result. So a job
+  stalled inside scoring (a download, FFmpeg or a Sonda batch that hangs)
+  keeps the container healthy for as long as it lasts, up to the worker's
+  one-hour job limit (`JOB_TIMEOUT_MS`): **healthy** means Sonda was ready at
+  the last check and the worker's loop is alive, not that a job is
+  progressing.
   Docker never restarts an unhealthy container by itself, and the manager
   decides cutover by `--check`, never by this status: a deploy while Sonda is
   briefly busy (which `--check` accepts) isn't rolled back, and the container
@@ -717,7 +724,8 @@ one when it recovers (`docker logs vox-eval-sondad`).
    succeeds, the worker's log has no "on the CPU" warning, and after its
    2-minute start period
    `docker inspect --format '{{.State.Health.Status}}' vox-eval-sondad`
-   prints `healthy`. Stop Sonda for a minute: the worker logs that Sonda is
+   prints `healthy`. Stop Sonda for two minutes (Docker needs three failed
+   health checks, 30 s apart): the worker logs that Sonda is
    unavailable, the health status turns `unhealthy`, and **Console >
    Post-Eval** shows the worker as online with its scorer unavailable rather
    than offline. Start Sonda again and both recover.
