@@ -10,6 +10,9 @@ import { createOrganizationsProvider } from "../../plugins/organizations/server/
 import { setOrganizations } from "../../server/organizations";
 
 async function main() {
+  // express-session only rejects a missing secret per request (a 500 with no
+  // cookie), so refuse to start, as production does without SESSION_SECRET.
+  if (!process.env.SESSION_SECRET) throw new Error("SESSION_SECRET is required");
   const orgPool = process.env.TEST_BROWSER_ORG_SCHEMA ? new Pool({ connectionString: process.env.TEST_PLUGIN_DATABASE_URL }) : null;
   if (orgPool) setOrganizations(createOrganizationsProvider(createPluginDb(orgPool, process.env.TEST_BROWSER_ORG_SCHEMA!)));
   const app = express(), server = createServer(app);
@@ -47,4 +50,4 @@ async function main() {
   process.on("SIGINT", () => { void stop(); });
   process.stdout.write(`ROUTING_READY ${JSON.stringify({ origin, id: coreRouting.id })}\n`);
 }
-void main().catch(() => process.exit(1));
+void main().catch((error) => { console.error(error); process.exit(1); });

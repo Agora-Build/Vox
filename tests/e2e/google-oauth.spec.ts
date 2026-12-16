@@ -41,10 +41,25 @@ test.describe("Google OAuth Integration", () => {
     page,
   }) => {
     // Exercise Vox's real redirect, not Google's network/login availability.
-    await page.route("https://accounts.google.com/**", (route) => route.fulfill({
-      contentType: "text/html",
-      body: "<!doctype html><title>OAuth authorization destination</title>",
-    }));
+    //
+    // Stub Vox's own start endpoint, not accounts.google.com. Playwright only
+    // routes the first request of a redirect chain, so a route on Google never
+    // sees the hop that Vox's 302 starts: that hop goes to the real network.
+    // Having interception on also breaks that hop. Google's TLS handshake sends
+    // an ACCEPT_CH frame, Chromium restarts the request to add the client hints
+    // it asks for, and Playwright never releases the restarted request. The
+    // navigation then hangs until the test times out.
+    // So take the endpoint's real response without following it, and give the
+    // browser a local page instead.
+    let redirect: { status: number; location: string } | undefined;
+    await page.route("**/api/plugins/oauth/google/start", async (route) => {
+      const response = await route.fetch({ maxRedirects: 0 });
+      redirect = { status: response.status(), location: response.headers()["location"] ?? "" };
+      await route.fulfill({
+        contentType: "text/html",
+        body: "<!doctype html><title>OAuth sign-in started</title>",
+      });
+    });
     await page.goto("/login");
     await page.waitForLoadState("domcontentloaded");
 
@@ -52,12 +67,13 @@ test.describe("Google OAuth Integration", () => {
     const googleButton = page.locator(
       'button:has-text("Google"), a:has-text("Google"), a[href*="google"]'
     );
-    const authorizationRequest = page.waitForRequest("https://accounts.google.com/**");
     await googleButton.first().click();
 
-    // A redirected request proves the browser followed Vox's Location header;
-    // waiting for Google's document to load would reintroduce a network dependency.
-    const url = new URL((await authorizationRequest).url());
+    // The button navigated the page to Vox's start endpoint...
+    await page.waitForURL("**/api/plugins/oauth/google/start");
+    // ...which redirects to Google's authorization endpoint.
+    expect(redirect?.status).toBe(302);
+    const url = new URL(redirect!.location);
     expect(url.origin + url.pathname).toBe("https://accounts.google.com/o/oauth2/v2/auth");
     expect(url.searchParams.get("state")).toMatch(/^[0-9a-f]{48}$/);
     expect(url.searchParams.get("client_id")).toBeTruthy();

@@ -1,5 +1,11 @@
 import { useState } from "react";
-import { loadStripe } from "@stripe/stripe-js";
+// The pure entry loads Stripe.js only when loadStripe() runs, which happens
+// when the card form opens. The main entry injects the script as soon as this
+// module is imported. App imports every page up front, so that put a
+// third-party script on every page. Its download holds the page's load event,
+// so a slow or stalled Stripe request held the load event of pages that never
+// use Stripe.
+import { loadStripe } from "@stripe/stripe-js/pure";
 import {
   Elements,
   CardElement,
