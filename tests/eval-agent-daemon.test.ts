@@ -1785,6 +1785,19 @@ describe("Eval Agent Daemon - aeval Version Detection", () => {
   });
 });
 
+describe("Eval Agent Daemon - per-chunk output dirs", () => {
+  // vox-agentd.ts can't be imported (its module-level main() starts the
+  // daemon). The labelling rule is tested in tests/eval-chunking.test.ts
+  // (artifactDirLabels, chunkArtifactPrefixes); this tripwire only checks that
+  // the upload and the chunk merge both take it from there.
+  const source = fs.readFileSync(path.join(__dirname, "..", "vox_eval_agentd", "vox-agentd.ts"), "utf8");
+
+  it("labels uploaded dirs and chunk recordings with the one shared rule", () => {
+    expect(source.match(/\bartifactDirLabels\(/g)).toHaveLength(1);
+    expect(source.match(/\bchunkArtifactPrefixes\(/g)).toHaveLength(1);
+  });
+});
+
 describe("Eval Agent Daemon - Script Validation", () => {
   const projectRoot = path.resolve(__dirname, "..");
   const daemonTsPath = path.join(projectRoot, "vox_eval_agentd", "vox-agentd.ts");

@@ -21,6 +21,8 @@ import rateLimit from "express-rate-limit";
 import { registerApiV1Routes } from "./routes-api-v1";
 import { generateSignedUrlForUser, getArtifactObjectStream, userBucket, putObject, getObjectStream, deleteObject, type UserBucket } from "./s3";
 import { artifactPreviewUrl, registerArtifactPreviewRoutes } from "./artifact-preview";
+import { getVoiceNaturalness, registerVoiceNaturalnessRoutes, voiceQueueRequest } from "./voice-naturalness";
+import { registerPostEvalWorkerRoutes } from "./post-eval-workers";
 import { checkStorageEndpoint, StorageEndpointError } from "./storage-endpoint";
 import { parseWavHeader, analyzeWavError, ANALYZE_MAX_BYTES, ANALYZE_HEADER_BYTES } from "@shared/wav";
 import type { EvalJob, InsertEvalJob, InsertEvalResult, JobSnapshot } from "@shared/schema";
@@ -469,6 +471,8 @@ export async function registerRoutes(
   registerCredentialTrialRoutes(app);
   registerAccountSessionRoutes(app);
   registerBrowserAssistanceRoutes(app);
+  registerVoiceNaturalnessRoutes(app);
+  registerPostEvalWorkerRoutes(app);
   registerArtifactPreviewRoutes(app, {
     user: getCurrentUser,
     job: (id) => storage.getEvalJob(id),
@@ -4975,7 +4979,8 @@ export async function registerRoutes(
         }
       }
 
-      await storage.updateEvalResultArtifacts(jobId, zipUrl, files || []);
+      const voice = voiceQueueRequest(auth.job, existing[0], files);
+      await storage.updateEvalResultArtifacts(jobId, zipUrl, files || [], voice);
       res.json({ message: "Artifacts stored" });
     } catch (error) {
       console.error("Error storing artifacts:", error);
@@ -6274,6 +6279,7 @@ export async function registerRoutes(
         job: publicEvalJob(job),
         result: result ? {
           ...result,
+          voiceNaturalness: await getVoiceNaturalness(result.id),
           artifactUrl: signedArtifactUrl,
           artifactFiles: signedFiles.length > 0 ? signedFiles : result.artifactFiles,
         } : null,

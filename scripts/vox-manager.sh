@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # vox-manager-script: 1
 #
-# Deploy Vox Core and brokers, or manage eval agent and Clash runner containers.
+# Deploy Vox Core, brokers, the naturalness scorer, and agent/runner containers.
 #
 # EVAL_TOKEN selects vox-eval-agentd; CLASH_TOKEN selects vox-clash-runner.
 #
@@ -22,13 +22,14 @@
 set -euo pipefail
 # Keep tokens in shell variables, not host helper environments, even under bash -a.
 set +a
-export -n EVAL_TOKEN CLASH_TOKEN AGENT_TOKEN RUNNER_TOKEN
+export -n EVAL_TOKEN CLASH_TOKEN AGENT_TOKEN RUNNER_TOKEN VOX_SONDAD_TOKEN
 
 usage() {
     echo "Usage: $0 [vox_agent] [--env path/to/vox-agent.env] [--force]"
     echo "       $0 vox [--env path/to/vox-core.env]"
     echo "       $0 vox check-env [--env path/to/vox-core.env]"
     echo "       $0 broker {auth-session|rest} [--env path/to/broker.env]"
+    echo "       $0 vox_eval_sondad [--env path/to/vox-eval-sondad.env]"
     echo "       $0 self"
     echo ""
     echo "  vox_agent  Install, upgrade or roll back agent/runner containers (default command)."
@@ -38,6 +39,8 @@ usage() {
     echo "  vox        Install or upgrade Core using ./vox-core.env by default. Upgrades back up PostgreSQL."
     echo "  vox check-env  Validate the Core env file without deploying."
     echo "  broker     Install or upgrade a broker using ./vox-auth-session-broker.env or ./vox-rest-broker.env."
+    echo "  vox_eval_sondad  Install or upgrade the naturalness scorer using ./vox-eval-sondad.env."
+    echo "  VOX_SONDAD_VERSION pins the scorer image. VOX_SONDAD_NETWORK defaults to host for local Sonda on Linux."
     echo "  Both $0 and $0 vox_agent load vox-agent.env from the current working directory by default."
     echo "  EVAL_TOKEN selects eval; CLASH_TOKEN selects Clash. Missing/empty tokens leave that service untouched."
     echo "  EVAL_VERSION / CLASH_VERSION select each service's image tag or sha256 manifest digest (default: latest)."
@@ -615,6 +618,39 @@ broker_ready() {
     esac
 }
 
+sondad_ready() {
+    docker exec "$1" node /app/sondad.mjs --check 2>/dev/null
+}
+
+deploy_sondad() (
+    set +x
+    local component=vox-eval-sondad file="${1:-vox-eval-sondad.env}" version network
+    local service_image service_image_id pinned_service_image deployed_id
+    local -A config=()
+    read_deployment_env "$file" Scorer config
+    [[ ${config[VOX_SONDAD_TOKEN]:-} =~ ^[^[:space:]]+$ &&
+       ${config[VOX_SONDAD_TOKEN]} != *\"* && ${config[VOX_SONDAD_TOKEN]} != *\'* ]] \
+        || core_error 'Set VOX_SONDAD_TOKEN to the unquoted token from Console > Post-Eval.'
+    version=${config[VOX_SONDAD_VERSION]:-latest}
+    valid_image_version "$version" || core_error 'VOX_SONDAD_VERSION must be a Docker image tag or sha256 manifest digest.'
+    network=${config[VOX_SONDAD_NETWORK]:-host}
+    [[ "$network" =~ ^[a-zA-Z0-9][a-zA-Z0-9_.-]*$ ]] || core_error 'VOX_SONDAD_NETWORK must be a Docker network name.'
+    # Optional: the Sonda the worker scores with (for example its image digest), stored with every score.
+    [[ -z ${config[SONDA_VERSION]:-} || ${config[SONDA_VERSION]} =~ ^[A-Za-z0-9][A-Za-z0-9._:/@+-]{0,199}$ ]] \
+        || core_error 'SONDA_VERSION must be an image reference, tag or version (letters, digits and . _ : / @ + -).'
+    [[ -n ${config[SONDA_VERSION]:-} ]] \
+        || echo "WARNING: SONDA_VERSION is not set in $file; scores won't record which Sonda produced them. Set it to the Sonda image you run."
+    command -v docker >/dev/null || core_error 'Docker is required to deploy the naturalness scorer.'
+    docker network inspect -- "$network" >/dev/null || core_error "Check the scorer's Docker network $network before deploying."
+    find_deployed_service "$component" "ghcr.io/agora-build/$component" || core_error 'Could not identify the existing scorer container.'
+    pull_service_image "ghcr.io/agora-build/$component" "$version" || core_error 'Could not pull and verify the scorer image.'
+    docker run --rm --pull=never --network "$network" --env-file "$file" "$pinned_service_image" --check \
+        || core_error "Scorer preflight failed. Check the Core token, Core schema, and Sonda's UTMOS batch endpoint and model."
+    printf 'Preparing %s on %s\n' "$service_image" "$network"
+    replace_service "$component" "$deployed_id" unless-stopped sondad_ready 60 true true \
+        --network "$network" --env-file "$file" "$pinned_service_image"
+)
+
 print_manual_download_instructions() {
     printf '%s\n' \
         'Manual download (saves vox-manager.sh in the current directory):' \
@@ -663,7 +699,7 @@ self_update() (
     fi
     mv -f -- "$update_tmp" "$script_path"
     echo "Updated script: $script_path"
-    echo "Run '$0 --help' for Core, broker, and agent commands."
+    echo "Run '$0 --help' for deployment and maintenance commands."
 )
 
 manager_command=vox_agent
@@ -684,6 +720,10 @@ case "${1:-}" in
         if [ "${1:-}" = check-env ]; then manager_command=check-env; shift; fi
         ;;
     vox_agent)
+        shift
+        ;;
+    vox_eval_sondad)
+        manager_command=vox_eval_sondad
         shift
         ;;
     broker)
@@ -727,6 +767,8 @@ while [ "$#" -gt 0 ]; do
                 echo "Error: --version is not supported; set EVAL_VERSION and CLASH_VERSION in the env file." >&2
             elif [ "$manager_command" = broker ]; then
                 echo "Error: --version is not supported; set VOX_BROKER_VERSION in the env file." >&2
+            elif [ "$manager_command" = vox_eval_sondad ]; then
+                echo "Error: --version is not supported; set VOX_SONDAD_VERSION in the env file." >&2
             else
                 echo "Error: --version is not supported; set VOX_CORE_VERSION in the env file." >&2
             fi
@@ -768,6 +810,11 @@ readonly manager_env_file manager_force
 
 if [ "$manager_command" = broker ]; then
     deploy_broker "$broker_type" "$manager_env_file"
+    exit 0
+fi
+
+if [ "$manager_command" = vox_eval_sondad ]; then
+    deploy_sondad "$manager_env_file"
     exit 0
 fi
 

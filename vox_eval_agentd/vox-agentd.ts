@@ -45,6 +45,7 @@ import { normalizeDialableNumber } from '../shared/steps';
 import { DialfClient, probeDialf, resolveDialfSocketPath, withSim, type DialfProbe } from './dialf-client';
 import { runPhoneJob, finishPhoneMetrics, type PhoneRunLog } from './phone-eval';
 import { runAnalyzeUpload, capabilitiesFor, aevalOnPath, writeLimited } from './analyze-upload';
+import { attachRecordingAnalysis } from './recording-analysis';
 import { detectLinkType, withLinkType } from './link-type';
 import { NetSignalsDetector, withNetSignals } from './net-signals';
 import { claimFirstAvailable, claimOutcome, type ClaimOutcome } from './job-pick';
@@ -74,6 +75,8 @@ import {
   buildChunkYaml,
   composeScenarioYaml,
   mergeChunkMetrics,
+  artifactDirLabels,
+  chunkArtifactPrefixes,
   computePerCaseAndRates,
   enrichMetricsWithTurns,
   parseTurnsJson,
@@ -136,6 +139,12 @@ interface EvalResult {
   naturalness: number | null;
   noiseReduction: number | null;
   rawData?: Record<string, unknown>;
+}
+
+/** One aeval run: its result and the output dir it wrote (null when it left none). */
+interface AevalRun {
+  result: EvalResult;
+  outputDir: string | null;
 }
 
 // ---------------------------------------------------------------------------
@@ -251,7 +260,6 @@ class VoxEvalAgentDaemon {
   private uploadQueue: UploadTask[] = [];
   private isUploading = false;
   private s3Warned = false;
-  private lastOutputDir: string | null = null;
   // Every output dir produced during the current job (one per chunk run), so
   // artifact upload covers ALL chunks — not just the last one.
   private jobOutputDirs: string[] = [];
@@ -778,7 +786,7 @@ class VoxEvalAgentDaemon {
       // No steps to split — run as-is
       const scenarioConfig = this.writeTempYaml(scenario, 'vox-scenario')!;
       tempFiles.push(scenarioConfig);
-      return this.runAeval(scenarioConfig);
+      return (await this.runAeval(scenarioConfig)).result;
     }
 
     const hasEvalFlowComposition = !!(config.stepsPrefix || config.stepsSuffix);
@@ -812,7 +820,7 @@ class VoxEvalAgentDaemon {
       const composed = composeScenarioYaml(parsed, evalFlowPrefix, parsed.steps, evalFlowSuffix);
       const f = this.writeTempYaml(composed, 'vox-scenario')!;
       tempFiles.push(f);
-      return this.runAeval(f);
+      return (await this.runAeval(f)).result;
     }
 
     // No evalFlow composition → eval set is self-contained (backward compat).
@@ -827,7 +835,7 @@ class VoxEvalAgentDaemon {
       const source = analysis === parsed.analysis ? scenario : toYaml({ ...parsed, analysis });
       const scenarioConfig = this.writeTempYaml(source, 'vox-scenario')!;
       tempFiles.push(scenarioConfig);
-      const result = await this.runAeval(scenarioConfig);
+      const { result } = await this.runAeval(scenarioConfig);
       // Rates need sample counts, which only exist for lab.trace bodies.
       if (groups.length === 1 && result.rawData && typeof result.rawData === 'object') {
         this.attachRates(result, [{
@@ -882,12 +890,15 @@ class VoxEvalAgentDaemon {
 
     const entries: ChunkMetricsEntry[] = [];
     const chunkResults: EvalResult[] = [];
+    const outputDirs: (string | null)[] = [];
 
     for (let i = 0; i < chunkFiles.length; i++) {
       const { group: g, file } = chunkFiles[i];
       console.log(`[Daemon] Running ${g.caseId}/${g.chunkId} (${i + 1}/${chunkFiles.length})`);
-      const result = await this.runAeval(file);
+      // This run's own output dir: a run that left none contributes no recordings.
+      const { result, outputDir } = await this.runAeval(file);
       chunkResults.push(result);
+      outputDirs.push(outputDir);
       entries.push({
         caseId: g.caseId,
         chunkId: g.chunkId,
@@ -897,6 +908,8 @@ class VoxEvalAgentDaemon {
           ? result.rawData as Record<string, unknown> : {},
       });
     }
+    // Labelled from every run's dir, as the upload labels them: one dir left uploads flat.
+    chunkArtifactPrefixes(outputDirs).forEach((prefix, i) => { entries[i].artifactPrefix = prefix; });
 
     console.log(`[Daemon] All ${chunkFiles.length} chunks complete — merging results`);
     const mergedRawData = mergeChunkMetrics(entries);
@@ -922,6 +935,9 @@ class VoxEvalAgentDaemon {
     );
     if (usableChunk) {
       console.warn('[Daemon] Merged turn-level metrics empty — using a chunk result with data');
+      if (usableChunk.rawData && mergedRawData.recording_analysis) {
+        usableChunk.rawData.recording_analysis = mergedRawData.recording_analysis;
+      }
       return usableChunk;
     }
 
@@ -948,7 +964,11 @@ class VoxEvalAgentDaemon {
     }
   }
 
-  private async runAeval(scenarioConfig: string): Promise<EvalResult> {
+  /**
+   * Run aeval once. Resolves its result and the output dir this run wrote
+   * (null when it left none), never a previous run's.
+   */
+  private async runAeval(scenarioConfig: string): Promise<AevalRun> {
     if (this.executionCancelled || this.stopping) throw new Error('Evaluation cancelled');
     let completed!: () => void;
     const completion = new Promise<void>(resolve => { completed = resolve; });
@@ -973,14 +993,14 @@ class VoxEvalAgentDaemon {
     }
   }
 
-  private runAevalProcess(scenarioConfig: string, sessionId: string): Promise<EvalResult> {
+  private runAevalProcess(scenarioConfig: string, sessionId: string): Promise<AevalRun> {
     if (this.executionCancelled) return Promise.reject(new Error('Evaluation cancelled'));
     let browserDir: string | null = null;
     if (supportsBrowserAssistance(this.aevalVersion)) {
       browserDir = fs.mkdtempSync(path.join(os.tmpdir(), 'vox-browser-'));
       this.browserSessions = new LocalBrowserSessions(path.join(browserDir, 'control.sock'));
     }
-    return new Promise<EvalResult>((resolve, reject) => {
+    return new Promise<AevalRun>((resolve, reject) => {
       const args = ['run', scenarioConfig, '--session-id', sessionId];
       if (browserDir) args.push('--browser-control-socket', path.join(browserDir, 'control.sock'), '--browser-assistance-timeout', String(browserAssistanceTimeoutSeconds()));
 
@@ -1033,7 +1053,7 @@ class VoxEvalAgentDaemon {
         if (sigkillTimer) clearTimeout(sigkillTimer);
         if (forceTimer) clearTimeout(forceTimer);
       };
-      const finish = (fn: (v: EvalResult) => void, v: EvalResult) => {
+      const finish = (fn: (v: AevalRun) => void, v: AevalRun) => {
         if (settled) return; settled = true; clearTimers(); fn(v);
       };
       const fail = (err: Error) => {
@@ -1104,12 +1124,15 @@ class VoxEvalAgentDaemon {
         if (settled) return; // already force-failed by the deadline
         console.log(`[Daemon] aeval exited with code ${code}${timedOut ? ' (timed out)' : ''}`);
 
-        // Always resolve output dir (artifacts exist even on failure)
+        // Always resolve output dir (artifacts exist even on failure). This
+        // run's own: if it can't be resolved, it is null — never the dir a
+        // previous run (another chunk) left behind.
         const allOutput = outCap.text + errCap.text;
+        let outputDir: string | null = null;
         try {
-          this.lastOutputDir = this.resolveAevalOutputDir(scenarioConfig, allOutput);
-          if (this.lastOutputDir && !this.jobOutputDirs.includes(this.lastOutputDir)) {
-            this.jobOutputDirs.push(this.lastOutputDir);
+          outputDir = this.resolveAevalOutputDir(scenarioConfig, allOutput);
+          if (outputDir && !this.jobOutputDirs.includes(outputDir)) {
+            this.jobOutputDirs.push(outputDir);
           }
         } catch { /* best effort */ }
 
@@ -1156,7 +1179,6 @@ class VoxEvalAgentDaemon {
           return;
         }
 
-        const outputDir = this.lastOutputDir!;
         // A truncated capture must not reach the stdout metrics fallback.
         // parseAevalStdout walks the WHOLE event log with a phase state machine
         // that defaults to 'response' until it sees a phase marker — so on a
@@ -1184,7 +1206,8 @@ class VoxEvalAgentDaemon {
           ));
           return;
         }
-        finish(resolve, results);
+        // A dir aeval never created (the last-resort guess) holds nothing that was uploaded.
+        finish(resolve, { result: results, outputDir: outputDir && fs.existsSync(outputDir) ? outputDir : null });
       });
 
       proc.on('error', (error) => {
@@ -1270,8 +1293,14 @@ class VoxEvalAgentDaemon {
    */
   private lastResultsFromStdout = false;
 
-  private parseAevalResults(outputDir: string, stdout: string): EvalResult {
+  private parseAevalResults(outputDir: string | null, stdout: string): EvalResult {
     this.lastResultsFromStdout = false;
+    if (!outputDir) {
+      // No output dir for this run: only its console output is its own.
+      console.warn(`[Daemon] aeval output dir not resolved — falling back to stdout parsing`);
+      this.lastResultsFromStdout = true;
+      return this.parseAevalStdout(stdout);
+    }
     // List session dir contents for debugging
     if (fs.existsSync(outputDir)) {
       try {
@@ -1345,6 +1374,10 @@ class VoxEvalAgentDaemon {
       const raw = fs.readFileSync(filePath, 'utf-8');
       console.log(`[Daemon] Reading ${path.basename(filePath)} (${raw.length} bytes)`);
       const metrics = JSON.parse(raw);
+      if (metrics.analysis_execution && path.basename(path.dirname(filePath)) === 'analysis') {
+        try { attachRecordingAnalysis(metrics, path.dirname(path.dirname(filePath))); }
+        catch { console.warn('[Daemon] Unable to read optional aeval recording evidence'); }
+      }
       console.log(`[Daemon] ${path.basename(filePath)} top-level keys: ${Object.keys(metrics).join(', ')}`);
 
       // --- Log raw aeval values ---
@@ -1812,17 +1845,19 @@ class VoxEvalAgentDaemon {
       return;
     }
 
-    const dirs = task.outputDirs.filter(d => fs.existsSync(d));
-    for (const missing of task.outputDirs.filter(d => !dirs.includes(d))) {
+    // Single-dir jobs keep the historical flat layout; multi-chunk jobs
+    // namespace each chunk by its scenario dir name (vox-<case>-<chunk>-...).
+    // The same rule labels recordings in a chunked result (artifactDirLabels).
+    const labels = artifactDirLabels(task.outputDirs.filter(d => fs.existsSync(d)));
+    const dirs = [...labels.keys()];
+    for (const missing of task.outputDirs.filter(d => !labels.has(d))) {
       console.warn(`[Daemon] Output dir not found for job ${task.jobId}: ${missing} — files may have been lost after restart`);
     }
     if (dirs.length === 0) {
       await this.updateArtifactStatus(task.jobId, 'failed');
       return;
     }
-    // Single-dir jobs keep the historical flat layout; multi-chunk jobs
-    // namespace each chunk by its scenario dir name (vox-<case>-<chunk>-...).
-    const labelFor = (d: string) => dirs.length === 1 ? '' : path.basename(path.dirname(d));
+    const labelFor = (d: string) => labels.get(d) ?? '';
 
     try {
       console.log(`[Daemon] Uploading artifacts for job ${task.jobId}...`);
@@ -2454,7 +2489,6 @@ class VoxEvalAgentDaemon {
     this.currentJobId = job.id;
     this.executionCancelled = false;
     this.browserObservation = null;
-    this.lastOutputDir = null;
     this.jobOutputDirs = [];
     this.lastCallMetadata = null;
     try {

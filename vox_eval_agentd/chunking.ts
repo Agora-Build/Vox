@@ -9,13 +9,15 @@
  *
  * Each emitted file's analysis preset is resolved per case from
  * `params.lab.cases[case_id].analysis` (falling back to the scenario's
- * top-level `analysis`). The built-in INT_FALSE preset follows the audio mode.
+ * top-level `analysis`). The default web and built-in INT_FALSE presets follow the audio mode.
  *
  * This module is imported by both the daemon (vox-agentd.ts) and the tests,
  * so the tested logic is the same code that runs in production.
  */
 
+import path from 'node:path';
 import yaml from 'js-yaml';
+import { recordingAnalyses, type RecordingAnalysis } from '../shared/recording-analysis';
 
 export const CHUNK_SIZE = 5; // soft max samples per aeval run — warn if exceeded
 
@@ -146,16 +148,23 @@ export function resolveCaseAnalysis(scenario: ParsedScenario, caseId?: string): 
   const lab = scenario.params?.lab as Record<string, unknown> | undefined;
   const cases = lab?.cases as Record<string, { analysis?: unknown }> | undefined;
   const analysis = (caseId === undefined ? undefined : cases?.[caseId]?.analysis) ?? scenario.analysis;
-  if (caseId !== undefined && caseId !== 'INT_FALSE') return analysis;
   if (!analysis || typeof analysis !== 'object' || !('preset' in analysis)) return analysis;
-
-  const browserPreset = 'config/analysis_presets/lab_int_false.yaml';
-  const nativePreset = 'config/analysis_presets/lab_int_false_native.yaml';
-  if (analysis.preset !== browserPreset && analysis.preset !== nativePreset) return analysis;
 
   // The pinned aeval defaults to native soundcard I/O when the scenario has no mode.
   const mode = scenario.audio_io?.mode ?? 'soundcard';
-  const preset = mode === 'soundcard' ? nativePreset : mode === 'web_hook' ? browserPreset : analysis.preset;
+  if (mode !== 'soundcard' && mode !== 'web_hook') return analysis;
+  let preset = analysis.preset;
+  if (preset === 'config/analysis_presets/default.yaml') {
+    preset = mode === 'soundcard'
+      ? 'config/analysis_presets/web_native.yaml'
+      : 'config/analysis_presets/web_hook.yaml';
+  } else if (caseId === undefined || caseId === 'INT_FALSE') {
+    const browserPreset = 'config/analysis_presets/lab_int_false.yaml';
+    const nativePreset = 'config/analysis_presets/lab_int_false_native.yaml';
+    if (preset === browserPreset || preset === nativePreset) {
+      preset = mode === 'soundcard' ? nativePreset : browserPreset;
+    }
+  }
   return preset === analysis.preset ? analysis : { ...analysis, preset };
 }
 
@@ -233,7 +242,46 @@ export interface ChunkMetricsEntry {
   sampleCount: number;
   /** True when samples measure interruption (audio.wait_for_speech_start present). */
   hasInterruptPhase: boolean;
+  /**
+   * Where this chunk's files sit among the job's uploaded artifacts (see
+   * chunkArtifactPrefixes): a directory name, undefined for the flat layout,
+   * or null when the chunk's run left no output dir — its recordings are
+   * then left out of the merged `recording_analysis`.
+   */
+  artifactPrefix?: string | null;
   metrics: Record<string, unknown>;
+}
+
+/**
+ * Where each aeval output dir's files go among a job's uploaded artifacts —
+ * the one rule both the daemon's upload and the chunk merge
+ * (chunkArtifactPrefixes) follow, so a recording's path in
+ * `recording_analysis` always names a file that was uploaded. It depends only
+ * on the distinct dirs that exist (null: a run that left none): a single dir
+ * uploads flat (''), several are each namespaced by their scenario dir name
+ * (the session dir's parent, vox-<case>-<chunk>-...). So a multi-chunk job in
+ * which only one run left a dir uploads that dir flat.
+ */
+export function artifactDirLabels(outputDirs: ReadonlyArray<string | null | undefined>): Map<string, string> {
+  const dirs = [...new Set(outputDirs.filter((dir): dir is string => !!dir))];
+  return new Map(dirs.map((dir) => [dir, dirs.length === 1 ? '' : path.basename(path.dirname(dir))]));
+}
+
+/**
+ * Each chunk's artifactPrefix, from the output dir of that chunk's OWN aeval
+ * run — never another chunk's — labelled as the upload labels it
+ * (artifactDirLabels over every chunk's dir): the dir's name, undefined for
+ * the flat layout, or null for a run that left no output dir. That run
+ * uploaded nothing, so it contributes no recordings, rather than recordings
+ * pointing at files that aren't there (Core skips a recording it can't find,
+ * silently).
+ */
+export function chunkArtifactPrefixes(outputDirs: ReadonlyArray<string | null>): Array<string | null | undefined> {
+  const labels = artifactDirLabels(outputDirs);
+  return outputDirs.map((dir) => {
+    const label = dir === null ? undefined : labels.get(dir);
+    return label === undefined ? null : label || undefined;
+  });
 }
 
 export interface ComputedRates {
@@ -489,6 +537,7 @@ export function computePerCaseAndRates(entries: ChunkMetricsEntry[]): {
 export function mergeChunkMetrics(entries: ChunkMetricsEntry[]): Record<string, unknown> {
   const allResponseTurns: Record<string, unknown>[] = [];
   const allInterruptTurns: Record<string, unknown>[] = [];
+  const recordings: RecordingAnalysis[] = [];
   let responseSummary: unknown;
   let interruptSummary: unknown;
   let aggregated: unknown;
@@ -498,6 +547,9 @@ export function mergeChunkMetrics(entries: ChunkMetricsEntry[]): Record<string, 
 
   for (const e of entries) {
     const m = e.metrics;
+    for (const recording of e.artifactPrefix === null ? [] : recordingAnalyses(m)) {
+      recordings.push(e.artifactPrefix ? { ...recording, file: `${e.artifactPrefix}/${recording.file}` } : recording);
+    }
     const rl = (m.response_metrics as Record<string, unknown> | undefined)?.latency as Record<string, unknown> | undefined;
     const il = (m.interruption_metrics as Record<string, unknown> | undefined)?.latency as Record<string, unknown> | undefined;
     // Annotate every turn with its case + chunk so merged data stays
@@ -544,6 +596,7 @@ export function mergeChunkMetrics(entries: ChunkMetricsEntry[]): Record<string, 
   if (networkResilience != null) merged.network_resilience = networkResilience;
   if (naturalness != null) merged.naturalness = naturalness;
   if (noiseReduction != null) merged.noise_reduction = noiseReduction;
+  if (recordings.length) merged.recording_analysis = recordings;
 
   return merged;
 }

@@ -12,6 +12,7 @@ vite.config.ts.*
 .env.local
 .env.*.local
 vox-agent.env
+vox-eval-sondad.env
 
 # Test data files (local dev only)
 tests/tests.dev.data

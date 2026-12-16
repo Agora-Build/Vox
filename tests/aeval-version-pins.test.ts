@@ -22,6 +22,19 @@ describe("aeval release pins", () => {
     expect(notes.match(/^#\s+aeval\s+v(\d+\.\d+\.\d+)\s*$/m)?.[1]).toBe(binaryVersion);
   });
 
+  it.skipIf(!hasRuntimeData)("ships the named web presets with optional transcription and the expected timebases", () => {
+    const stages = (name: string) => (yaml.load(fs.readFileSync(path.join(dataPath, "config/analysis_presets", name), "utf8")) as {
+      stages: Array<{ stage: string; config: Record<string, unknown> }>;
+    }).stages;
+    const native = stages("web_native.yaml");
+    const hook = stages("web_hook.yaml");
+    expect(native).toContainEqual({ stage: "events", config: { timebase: "native_recording" } });
+    expect(native).toContainEqual({ stage: "stt", config: expect.objectContaining({ provider: "whisper", source: "native_turns", optional: true }) });
+    expect(native.findIndex(({ stage }) => stage === "stt")).toBeGreaterThan(native.findIndex(({ stage }) => stage === "turn_segmenter"));
+    expect(hook).toContainEqual({ stage: "vad", config: expect.objectContaining({ events: true }) });
+    expect(hook).toContainEqual({ stage: "stt", config: expect.objectContaining({ provider: "whisper", optional: true }) });
+  });
+
   it.each([
     { arch: "X86_64", asset: "aeval-linux-x86_64" },
     { arch: "ARM64", asset: "aeval-linux-arm64" },

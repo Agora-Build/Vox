@@ -30,12 +30,19 @@ import {
   headlineLatencyVals,
   buildChunkYaml,
   mergeChunkMetrics,
+  artifactDirLabels,
+  chunkArtifactPrefixes,
   composeScenarioYaml,
 } from "../vox_eval_agentd/chunking";
+import path from "node:path";
+import { recordingAnalyses } from "../shared/recording-analysis";
 
 const pad = (i: number) => String(i).padStart(3, "0");
 const browserFalsePreset = "config/analysis_presets/lab_int_false.yaml";
 const nativeFalsePreset = "config/analysis_presets/lab_int_false_native.yaml";
+const defaultPreset = "config/analysis_presets/default.yaml";
+const nativeWebPreset = "config/analysis_presets/web_native.yaml";
+const hookWebPreset = "config/analysis_presets/web_hook.yaml";
 
 // Test-only stats helpers — mirror the daemon's metrics parser so we can assert
 // that merged turn-level data produces sensible MED/SD/P95.
@@ -342,7 +349,27 @@ describe("resolveCaseAnalysis", () => {
       params: { lab: { cases: { INT_FALSE: { analysis: { preset: "x" } } } } },
       steps: [],
     };
-    expect(resolveCaseAnalysis(scenario, "RSP_BASIC")).toEqual({ preset: "config/analysis_presets/default.yaml" });
+    expect(resolveCaseAnalysis(scenario, "RSP_BASIC")).toEqual({ preset: nativeWebPreset });
+  });
+
+  it.each([
+    [undefined, nativeWebPreset],
+    ["soundcard", nativeWebPreset],
+    ["web_hook", hookWebPreset],
+    ["custom", defaultPreset],
+  ])("resolves the historical web default with audio mode %s", (mode, preset) => {
+    const analysis = { preset: defaultPreset, report: { template: "medialab.html.jinja2" } };
+    const scenario: ParsedScenario = { name: "s", analysis, audio_io: { mode }, steps: [] };
+    expect(resolveCaseAnalysis(scenario, "INT_BASIC")).toEqual({ ...analysis, preset });
+    expect(analysis.preset).toBe(defaultPreset);
+  });
+
+  it("keeps explicit custom and named analysis presets", () => {
+    for (const preset of [hookWebPreset, nativeWebPreset, "custom.yaml"]) {
+      const analysis = { preset };
+      const scenario: ParsedScenario = { name: "s", analysis, steps: [] };
+      expect(resolveCaseAnalysis(scenario, "RSP_BASIC")).toBe(analysis);
+    }
   });
 
   it("returns undefined when neither per-case nor top-level analysis exists", () => {
@@ -397,7 +424,7 @@ describe("buildChunkYaml", () => {
     const intF = buildChunkYaml(scenario, prefix, [{ steps: [{ type: "lab.trace" }], caseId: "INT_FALSE", chunkId: "chunk_001" }], suffix, "INT_FALSE", "chunk_001");
     const rspAnalysis = (yaml.load(rsp) as Record<string, unknown>).analysis as Record<string, unknown>;
     const intAnalysis = (yaml.load(intF) as Record<string, unknown>).analysis as Record<string, unknown>;
-    expect(rspAnalysis.preset).toBe("config/analysis_presets/default.yaml");
+    expect(rspAnalysis.preset).toBe(nativeWebPreset);
     expect(intAnalysis).toEqual({ preset: nativeFalsePreset, report: { template: "medialab.html.jinja2" } });
   });
 
@@ -472,6 +499,67 @@ function iTurns(m: Record<string, unknown>) {
 function entry(metrics: Record<string, unknown>, over: Partial<ChunkMetricsEntry> = {}): ChunkMetricsEntry {
   return { caseId: "RSP", chunkId: "chunk_001", sampleCount: 5, hasInterruptPhase: false, metrics, ...over };
 }
+
+describe("artifact labels: the upload and the chunk merge", () => {
+  // aeval writes output/<scenario-basename>/<session>/; a multi-dir upload names each run's files by <scenario-basename>.
+  const session = (scenario: string) => path.join("/app/aeval-data/output", scenario, "20261215_101500_ab12");
+  // Each chunk's aeval evidence names the same relative file, as every run writes recordings/session.wav.
+  const recordingId = `sha256:${"c".repeat(64)}`;
+  const chunk = (latency: number) => ({
+    ...respChunk([latency]),
+    recording_analysis: [{ recordingId, file: "recordings/session.wav", agentChannel: 1,
+      turns: [{ id: `${recordingId}:turn:0`, index: 0, agentSpans: [{ start_s: 1, end_s: 2 }] }] }],
+  });
+  const merge = (runs: Array<string | null>) => {
+    const prefixes = chunkArtifactPrefixes(runs);
+    return mergeChunkMetrics(runs.map((_dir, i) => entry(chunk(500 + i * 100), { chunkId: `chunk_00${i + 1}`, artifactPrefix: prefixes[i] })));
+  };
+  // What the daemon's upload names each run's recording (uploadArtifacts: <label>/<path in the dir>, or flat).
+  const uploaded = (runs: Array<string | null>) => {
+    const labels = artifactDirLabels(runs);
+    return [...labels.keys()].map((dir) => [labels.get(dir), "recordings/session.wav"].filter(Boolean).join("/"));
+  };
+
+  it("labels one distinct dir flat and several by their scenario dir names, ignoring runs with none", () => {
+    const a = session("vox-RSP-chunk_001-a");
+    const c = session("vox-RSP-chunk_003-c");
+    expect([...artifactDirLabels([a])]).toEqual([[a, ""]]);
+    expect([...artifactDirLabels([a, null, c])]).toEqual([[a, "vox-RSP-chunk_001-a"], [c, "vox-RSP-chunk_003-c"]]);
+    expect([...artifactDirLabels([null, a, null, undefined])]).toEqual([[a, ""]]);
+    expect([...artifactDirLabels([a, a])]).toEqual([[a, ""]]); // the same dir twice is one dir
+    expect(artifactDirLabels([null, null]).size).toBe(0);
+  });
+
+  it("gives each chunk the label of its own run's dir: a name, undefined when flat, null without a dir", () => {
+    const a = session("vox-RSP-chunk_001-a");
+    const c = session("vox-RSP-chunk_003-c");
+    expect(chunkArtifactPrefixes([a, null, c])).toEqual(["vox-RSP-chunk_001-a", null, "vox-RSP-chunk_003-c"]);
+    expect(chunkArtifactPrefixes([a])).toEqual([undefined]);
+    // A multi-chunk job where only one run left a dir: the upload flattens it, so the prefix does too.
+    expect(chunkArtifactPrefixes([null, a, null])).toEqual([null, undefined, null]);
+    expect(chunkArtifactPrefixes([null, null])).toEqual([null, null]);
+  });
+
+  it("files every merged recording under a name the upload produces, and leaves out runs with no dir", () => {
+    const a = session("vox-RSP-chunk_001-a");
+    const b = session("vox-RSP-chunk_002-b");
+    const c = session("vox-RSP-chunk_003-c");
+    const cases: Array<[Array<string | null>, string[]]> = [
+      [[a, b, c], ["vox-RSP-chunk_001-a/recordings/session.wav", "vox-RSP-chunk_002-b/recordings/session.wav", "vox-RSP-chunk_003-c/recordings/session.wav"]],
+      [[a, null, c], ["vox-RSP-chunk_001-a/recordings/session.wav", "vox-RSP-chunk_003-c/recordings/session.wav"]],
+      [[null, null, c], ["recordings/session.wav"]],
+      [[a], ["recordings/session.wav"]],
+      [[null, null], []],
+    ];
+    for (const [runs, files] of cases) {
+      const merged = merge(runs);
+      expect(recordingAnalyses(merged).map((recording) => recording.file), JSON.stringify(runs)).toEqual(files);
+      expect(uploaded(runs), JSON.stringify(runs)).toEqual(files);
+      // Latencies of a run without a dir still count: only its recordings, never uploaded, are left out.
+      expect(rTurns(merged)).toHaveLength(runs.length);
+    }
+  });
+});
 
 describe("mergeChunkMetrics", () => {
   it("concatenates and re-indexes response turns", () => {
@@ -914,7 +1002,7 @@ describe("end-to-end: full chunking pipeline", () => {
       const parsed = yaml.load(buildChunkYaml(scenario, stepsPrefix, g.samples, stepsSuffix, g.caseId, g.chunkId)) as Record<string, unknown>;
       expect(Array.isArray(parsed.steps)).toBe(true);
       const preset = ((parsed.analysis as Record<string, unknown>).preset) as string;
-      expect(preset).toBe(g.caseId === "INT_FALSE" ? nativeFalsePreset : "config/analysis_presets/default.yaml");
+      expect(preset).toBe(g.caseId === "INT_FALSE" ? nativeFalsePreset : nativeWebPreset);
       names.push(parsed.name as string);
     }
     expect(names).toHaveLength(6);

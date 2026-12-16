@@ -7,7 +7,7 @@
 
 import { S3Client, GetObjectCommand, PutObjectCommand, DeleteObjectCommand } from "@aws-sdk/client-s3";
 import type { Readable } from "stream";
-import { checkStorageEndpoint, guardedRequestHandler } from "./storage-endpoint";
+import { checkStorageEndpoint, guardedRequestHandler, StorageEndpointError } from "./storage-endpoint";
 import { getSignedUrl } from "@aws-sdk/s3-request-presigner";
 import { storage, decryptValue } from "./storage";
 import type { ArtifactObject } from "./artifact-preview";
@@ -130,7 +130,39 @@ export async function getArtifactObjectStream(userId: number, key: string, signa
     const body = out.Body as Readable | undefined;
     if (!body) throw new Error("Artifact storage returned no data");
     return { body, contentLength: out.ContentLength, contentEncoding: out.ContentEncoding, close: () => { body.destroy(); client.destroy(); } };
-  } catch (error) { client.destroy(); throw error; }
+  } catch (error) {
+    client.destroy();
+    if (userConfig && typeof error === "object" && error !== null) ownerStorageFailures.add(error);
+    throw error;
+  }
+}
+
+/** Failures getArtifactObjectStream raised from the owner's own bucket (Storage page), not system storage. */
+const ownerStorageFailures = new WeakSet<object>();
+/** 400/403 answers about the request's timing rather than the owner's bucket: Core's clock or a slow upload. */
+const TRANSIENT_REFUSALS = new Set(["RequestTimeout", "RequestTimeTooSkewed"]);
+
+/**
+ * What a failed getArtifactObjectStream means for the job that needed the object:
+ * - `missing`: no such object (404, NoSuchKey).
+ * - `refused`: the owner's own bucket refused definitively. Either the SSRF
+ *   guard refused its endpoint (StorageEndpointError), or the bucket answered
+ *   400/401/403 (AccessDenied, InvalidAccessKeyId, SignatureDoesNotMatch and
+ *   similar). Only that owner's jobs are affected, and a retry cannot help
+ *   until the owner fixes the Storage page settings.
+ * - `unavailable`: anything else. That covers 5xx, throttling (429, 503
+ *   SlowDown), a network error or timeout, a clock-skew or request-timeout
+ *   answer, and system storage refusing Core or not being configured. These
+ *   are Core's own storage problems, an outage for every job.
+ */
+export function artifactStorageFailure(error: unknown): "missing" | "refused" | "unavailable" {
+  const failure = error as { name?: unknown; $metadata?: { httpStatusCode?: unknown } } | null | undefined;
+  const status = failure?.$metadata?.httpStatusCode;
+  if (failure?.name === "NoSuchKey" || status === 404) return "missing";
+  if (error instanceof StorageEndpointError) return "refused";
+  const owner = typeof error === "object" && error !== null && ownerStorageFailures.has(error);
+  if (owner && (status === 400 || status === 401 || status === 403) && !TRANSIENT_REFUSALS.has(String(failure?.name))) return "refused";
+  return "unavailable";
 }
 
 // ==================== THE USER'S OWN BUCKET (Tools → Analyze) ====================
